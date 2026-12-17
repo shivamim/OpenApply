@@ -149,7 +149,7 @@ document.addEventListener("click",e=>{
 });
 document.addEventListener("keydown",e=>{if(e.key==="Enter"&&e.target.matches("[role=button][data-action]")){e.target.click();e.preventDefault()}});
 document.addEventListener("submit",e=>{
- const f=e.target;if(!f.id)return;e.preventDefault();const data=new FormData(f),button=f.querySelector("button[type=submit]");
+ const f=e.target,formId=f.getAttribute("id");if(!formId)return;e.preventDefault();const data=new FormData(f),button=f.querySelector("button[type=submit]");
  const action={
  "import-form":async()=>{const result=await api("/jobs/import",{method:"POST",body:JSON.stringify({url:value(data,"url"),title:value(data,"title"),company:value(data,"company"),location:value(data,"location"),description:value(data,"description"),remote:data.has("remote"),prepare:data.has("prepare")})});dialog.close();state.page="applications";state.appFilter="all";state.appQuery="";await refresh();toast(result.existing?"Posting already tracked — no duplicate created":result.queued?"Imported and queued for agents":"Private posting saved")},
  "pipeline-filter":async()=>{state.appFilter=value(data,"status");state.appQuery=value(data,"query");render()},
@@ -161,7 +161,7 @@ document.addEventListener("submit",e=>{
  "profile-form":async()=>{const payload={name:value(data,"name"),phone:value(data,"phone"),skills:list(data,"skills"),verified:data.has("verified"),answers:Object.fromEntries(screening.map(([k])=>[k,value(data,"answer_"+k)]))};await api("/profile",{method:"PUT",body:JSON.stringify(payload)});await refresh();toast("Career profile saved")},
  "settings-form":async()=>{const payload={roles:list(data,"roles"),locations:list(data,"locations"),remote_only:data.has("remote_only"),experience_level:value(data,"experience_level"),min_match:Number(value(data,"min_match")),schedule:data.has("schedule"),interval_hours:Number(value(data,"interval_hours")),mode:value(data,"mode"),daily_limit:Number(value(data,"daily_limit")),ai_consent:data.has("ai_consent"),auto_boards:data.getAll("boards"),agentic_enabled:data.has("agentic_enabled"),agent_paused:state.me.preferences.agent_paused,preparation_limit:Number(value(data,"preparation_limit")),ai_budget:Number(value(data,"ai_budget"))};if(payload.mode==="auto"&&!confirm("Enable automatic applications only to your selected authorized employer boards, within your match and daily limits?"))return;await api("/preferences",{method:"PUT",body:JSON.stringify(payload)});await refresh();toast("Preferences saved")},
  "status-form":async()=>{const jid=state.selected;await api("/applications/"+Number(value(data,"id")),{method:"PATCH",body:JSON.stringify({status:value(data,"status"),notes:value(data,"notes")})});await refresh();reopen(jid);toast("Tracker updated; no application sent")}
- }[f.id];if(action)void busy(button,action)
+ }[formId];if(action)void busy(button,action)
 });
 (async()=>{try{const c=await api("/auth/config");state.registration=c.registration;if(c.registration==="closed")state.auth="login"}catch{}try{await load();render()}catch{state.me=null;auth()}})();
 

@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory() as tmp:
             browser=p.chromium.launch()
             page=browser.new_page(viewport={"width":1440,"height":900})
             errors=[]
-            page.on("pageerror",lambda error:errors.append(str(error)))
+            page.on("pageerror",lambda error:(errors.append(str(error)),print("Browser page error:",str(error))))
             try:
                 page.goto("http://127.0.0.1:8769/")
                 page.locator("#auth-form [name=name]").fill("Browser Test")
@@ -58,11 +58,15 @@ with tempfile.TemporaryDirectory() as tmp:
                 page.locator('[data-page="applications"]').first.click()
                 page.locator(".table-link").click()
                 page.locator("#status-form [name=status]").select_option("applied")
-                page.locator("#status-form button[type=submit]").click()
+                with page.expect_response(lambda r:r.request.method=="PATCH" and "/api/applications/" in r.url) as status_response:
+                    page.locator("#status-form button[type=submit]").click()
+                assert status_response.value.ok,status_response.value.text()
                 expect(page.locator("#followup-form")).to_be_visible()
                 page.locator("#followup-form [name=due]").fill((datetime.date.today()+datetime.timedelta(days=2)).isoformat())
                 page.locator("#followup-form [name=contacted]").check()
-                page.locator("#followup-form button[type=submit]").click()
+                with page.expect_response(lambda r:r.request.method=="PUT" and "/follow-up" in r.url) as followup_response:
+                    page.locator("#followup-form button[type=submit]").click()
+                assert followup_response.value.ok,followup_response.value.text()
                 expect(page.locator("#followup-form")).to_contain_text("Last contact:")
                 page.locator("#job-dialog [data-action=close]").click()
                 page.locator('[data-page="overview"]').first.click()
