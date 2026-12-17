@@ -332,6 +332,18 @@ def applications(user=Depends(session)):
             item=dict(row);item["draft"]=json.loads(item["draft"]);item["job"]=j;result.append(item)
     return result
 
+def reconcile_agent_status(con,uid,app_id,status):
+    # A manually progressed tracker should stop showing a pending agent decision.
+    # Preserve prepared material and provider receipts but revoke active task leases.
+    if status not in {"applied","interview","offer","rejected","withdrawn"}:return
+    task=con.execute("SELECT * FROM agent_tasks WHERE user_id=? AND application_id=?",(uid,app_id)).fetchone()
+    if not task or task["state"] in {"submitted","skipped","cancelled"}:return
+    item=con.execute("SELECT receipt FROM applications WHERE id=? AND user_id=?",(app_id,uid)).fetchone()
+    state="submitted" if item and item["receipt"] else "skipped"
+    reason="Employer receipt recorded" if state=="submitted" else "Application status updated by you; no employer receipt recorded"
+    con.execute("UPDATE agent_tasks SET stage='done',state=?,reason=?,lease_token='',lease_until=0,updated=? WHERE id=?",(state,reason,storage.now(),task["id"]))
+    agent.event(con,task,"done",state,reason)
+
 class Status(BaseModel):
     status:Literal["saved","ready","applied","interview","offer","rejected","withdrawn"]
     notes:str=Field("",max_length=4000)
@@ -347,6 +359,7 @@ def status(app_id:int,body:Status,user=Depends(session)):
         if body.status=="applied" and item["status"]!="applied":due=storage.now()+7*86400
         elif body.status in {"rejected","withdrawn","offer","interview","saved","ready"}:due=0
         con.execute("UPDATE applications SET status=?,notes=?,updated=?,follow_up_at=? WHERE id=? AND user_id=?",(body.status,body.notes,storage.now(),due,app_id,user["id"]))
+        reconcile_agent_status(con,user["id"],app_id,body.status)
         storage.event(con,user["id"],"application","Status manually updated to "+body.status)
     return {"ok":True}
 
@@ -583,6 +596,7 @@ def resolve_signal(signal_id:int,body:SignalAction,user=Depends(session)):
         if body.accept and app["status"]=="submitting":raise HTTPException(409,"Submission is still in progress")
         if body.accept and sig["kind"] in {"interview","offer","rejected"}:
             con.execute("UPDATE applications SET status=?,updated=?,follow_up_at=0 WHERE id=? AND user_id=?",(sig["kind"],storage.now(),app["id"],user["id"]))
+            reconcile_agent_status(con,user["id"],app["id"],sig["kind"])
         con.execute("UPDATE response_signals SET state=? WHERE id=?",("accepted" if body.accept else "dismissed",signal_id))
         storage.event(con,user["id"],"response","Recruiter signal confirmed" if body.accept else "Recruiter signal dismissed")
     return {"ok":True}

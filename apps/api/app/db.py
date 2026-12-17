@@ -134,6 +134,9 @@ def init():
         for row in con.execute("SELECT id,preferences FROM users WHERE json_extract(preferences,'$.mode')='auto' AND COALESCE(json_extract(preferences,'$.agentic_enabled'),0)=0").fetchall():
             con.execute("UPDATE users SET preferences=json_set(preferences,'$.mode','review') WHERE id=?",(row["id"],))
             event(con,row["id"],"settings","Legacy auto mode changed to review; enable specialist agents to opt in again")
+        con.execute("""UPDATE agent_tasks SET state='skipped',stage='done',reason='Application already progressed',lease_token='',lease_until=0
+            WHERE state NOT IN ('submitted','skipped','cancelled') AND application_id IN
+            (SELECT id FROM applications WHERE status IN ('applied','interview','offer','rejected','withdrawn') AND receipt='')""")
         if os.name != "nt":
             os.chmod(DB_PATH, 0o600)
 

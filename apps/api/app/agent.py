@@ -82,6 +82,8 @@ def advance(task,stage,state,reason,assessment=None,packet=None,stamp=None,attem
         result=con.execute("UPDATE agent_tasks SET "+",".join(f"{k}=?" for k in update)+" WHERE id=? AND lease_token=? AND state='running'",[*update.values(),task["id"],task["lease_token"]])
         if result.rowcount:
             event(con,task,stage,state,reason)
+            if state=="ready":
+                con.execute("UPDATE applications SET status='ready',updated=? WHERE id=? AND user_id=? AND status='saved'",(storage.now(),task["application_id"],task["user_id"]))
             if state in TERMINAL:storage.event(con,task["user_id"],"agent",reason)
         return bool(result.rowcount)
 

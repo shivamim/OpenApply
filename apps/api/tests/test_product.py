@@ -109,6 +109,17 @@ class ProductTests(unittest.TestCase):
         self.assertEqual(r.status_code,200,r.text);self.assertEqual(r.json()["queued"],0)
         self.assertEqual(self.client.get("/api/applications").json(),[])
         run=self.client.get("/api/today").json()["runs"][0];self.assertEqual(run["found"],1);self.assertEqual(run["queued"],0)
+    def test_agent_packet_and_manual_status_reconcile(self):
+        self.profile();self.prefs(mode="review",agentic_enabled=True,roles=["Data Analyst"])
+        a=self.import_job(prepare=True);self.assertTrue(a["queued"])
+        for _ in range(3):self.assertTrue(asyncio.run(agent.run_one()))
+        self.assertEqual(self.client.get("/api/applications").json()[0]["status"],"ready")
+        task=self.client.get("/api/agents").json()["tasks"][0]
+        self.assertEqual(task["state"],"ready")
+        res=self.client.patch(f"/api/applications/{a['application_id']}",headers=self.headers,json={"status":"applied"})
+        self.assertEqual(res.status_code,200,res.text)
+        self.assertEqual(self.client.get("/api/agents").json()["tasks"][0]["state"],"skipped")
+        self.assertEqual(self.client.get(f"/api/agents/{task['id']}/packet").status_code,200)
     def test_discovery_failure_is_persisted(self):
         with patch("app.engine.discover",new=AsyncMock(side_effect=RuntimeError("secret provider diagnostic"))):
             r=self.client.post("/api/discover",headers=self.headers)
