@@ -2,7 +2,7 @@
 import re
 from typing import Literal
 from pydantic import BaseModel, Field
-from .intelligence import groq_json, has_term, match
+from .intelligence import groq_json, has_term, match, extract_skills
 
 MEMORY_KEYS=("current_ctc","expected_ctc","notice_period","experience","work_authorization","relocation","availability")
 class Requirement(BaseModel):
@@ -48,7 +48,10 @@ def verify_evaluation(raw,user,job,prof,prefs):
         # Existence of a quote is not proof of entailment; sensitive eligibility needs review.
         evidenced=exact_excerpt(user["resume_text"],q)
         req["candidate_quote"]=q if evidenced else ""
-        req["state"]="evidenced" if evidenced and req["kind"] in {"skill","education"} else "review" if evidenced else "missing"
+        # Exact textual overlap is stronger than an arbitrary real resume quote.
+        posting_skills=extract_skills(req["posting_quote"])
+        common=bool(posting_skills) and all(has_term(q,s) for s in posting_skills)
+        req["state"]="evidenced" if evidenced and req["kind"]=="skill" and common else "review" if evidenced else "missing"
         requirements.append(req)
     for q in raw["screening"]:
         if not exact_excerpt(posting,q["posting_quote"]):
@@ -58,6 +61,7 @@ def verify_evaluation(raw,user,job,prof,prefs):
         questions.append({**q,"answer":ans if isinstance(ans,str) else "","state":"saved_answer" if ans else "needs_input"})
     deterministic=match(job,prof,prefs)
     uncertain=[str(x)[:240] for x in raw["uncertainty"] if x]
+    if any(not has_term(user["resume_text"],skill) for skill in deterministic["matched_skills"]):uncertain.append("Some profile skills are not present in the uploaded resume; confirm relevance")
     if invalid:uncertain.append(f"{invalid} model-proposed excerpts did not match source documents")
     # Detect explicit risk signals even if the model omitted them. Do not infer eligibility.
     if re.search(r"\b(?:visa sponsorship|work authori[sz]ation|security clearance|citizenship|citizen|right to work|\d+\+?\s+years? of experience|must reside|must be based)\b",posting,re.I):

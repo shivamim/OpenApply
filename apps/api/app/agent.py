@@ -36,13 +36,14 @@ def enqueue(con,user_id,app_id,prefs):
 def usage(con,uid):
     return con.execute("SELECT COUNT(*) FROM agent_ai_usage WHERE user_id=? AND created>=?",(uid,storage.now()-86400)).fetchone()[0]
 
-def reserve_ai(user_id):
+def reserve_ai(user_id,require_agent=True):
     with storage.db() as con:
         con.execute("BEGIN IMMEDIATE")
         user=con.execute("SELECT * FROM users WHERE id=?",(user_id,)).fetchone()
         if not user:return False
         _,prefs=engine.user_data(user)
-        if not (prefs["agentic_enabled"] and not prefs["agent_paused"] and prefs["ai_consent"] and os.getenv("GROQ_API_KEY")):return False
+        if not (prefs["ai_consent"] and os.getenv("GROQ_API_KEY")):return False
+        if require_agent and (not prefs["agentic_enabled"] or prefs["agent_paused"]):return False
         if usage(con,user_id)>=prefs["ai_budget"]:return False
         con.execute("DELETE FROM agent_ai_usage WHERE created<?",(storage.now()-7*86400,))
         con.execute("INSERT INTO agent_ai_usage(user_id,created) VALUES(?,?)",(user_id,storage.now()))
@@ -65,6 +66,14 @@ def claim():
 def advance(task,stage,state,reason,assessment=None,packet=None,stamp=None,attempts=0,delay=0):
     with storage.db() as con:
         con.execute("BEGIN IMMEDIATE")
+        if assessment is not None or packet is not None:
+            owner=con.execute("SELECT * FROM users WHERE id=?",(task["user_id"],)).fetchone()
+            _,job=engine.application_job(con,task["user_id"],task["application_id"])
+            current=con.execute("SELECT snapshot FROM agent_tasks WHERE id=? AND lease_token=?",(task["id"],task["lease_token"])).fetchone()
+            expected=stamp if stamp is not None else current["snapshot"] if current else ""
+            # A revoked consent or changed resume/posting invalidates unpublished work.
+            if owner and job and expected and expected!=snapshot(owner,job):
+                stage,state,reason,assessment,packet,stamp="evaluate","queued","Candidate or policy changed; restarting",{},{},""
         update={"stage":stage,"state":state,"reason":reason[:500],"attempts":attempts,"next_at":storage.now()+delay,
                 "lease_token":"","lease_until":0,"updated":storage.now()}
         if assessment is not None:update["assessment"]=json.dumps(assessment,ensure_ascii=False)
@@ -87,7 +96,7 @@ async def process(task):
     if not owner or not app or not job:return
     prof,prefs=engine.user_data(owner)
     stage=task["stage"]
-    if app["status"]=="applied" and app["receipt"]:
+    if app["receipt"]:
         advance(task,"done","submitted","Employer receipt already recorded");return
     if app["attempt_at"]:
         # An external attempt is never repeated, including recovered process crashes.
@@ -140,7 +149,7 @@ async def process(task):
                 if not current or current["lease_token"]!=task["lease_token"] or current["state"]!="running":return
             result=await engine.submit(owner["id"],app["id"],automatic=True,agent_snapshot=stamp)
             state="submitted" if result["status"]=="applied" else "needs_input"
-            advance(task,"done",state,"Employer confirmed application" if state=="submitted" else "Submission not confirmed; check employer before retrying");return
+            advance(task,"done",state,"Employer confirmed application" if state=="submitted" else "Preflight stopped; nothing sent. Review before retrying." if result["status"]=="ready" else "Submission not confirmed; check employer before retrying");return
         advance(task,"done","blocked","Unknown workflow stage")
     except ValueError as exc:
         # A provider-validation exception may contain personal data: never persist raw errors.

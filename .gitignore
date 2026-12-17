@@ -9,3 +9,9 @@ __pycache__/
 *.sqlite3*
 .DS_Store
 node_modules/
+
+browser-failure.png
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm

@@ -2,7 +2,22 @@
 
 A private, self-hosted agentic career workspace that discovers opportunities, evaluates evidence, prepares application packets, manages exceptions and executes authorized submissions. OpenApply uses Groq-hosted open-weight models for optional AI assistance, with deterministic action policy and a durable SQLite queue.
 
-## Agentic workflow (v2)
+## OpenApply 3.0 — release candidate
+
+The Today workspace is designed for daily use, not constant monitoring:
+- Guided readiness checklist, prioritized agent exceptions, follow-up planner, and recent scan health.
+- Import any permitted public HTTPS listing by pasting its details. No job-page scraping. Private imports and public source aliases deduplicate by conservative canonical posting link.
+- Review and filter the application pipeline. Applied items default to a seven-day follow-up reminder; set or clear a date and record contact. These are in-app reminders only; OpenApply never sends follow-up email itself.
+- Separate pending, failed, partial and completed discovery runs. Live source outages, unavailable AI and stale evidence are visible, not reported as successful work.
+- All model usage (including manual drafts and AI resume skill extraction) uses the same rolling daily call limit.
+- Change password and revoke previous sessions; export your private profile, original resume, application CSV and JSON data without password hashes, session tokens, intake tokens or employer credentials.
+- Optional invite-only or closed registration, bounded request bodies, database-aware health checks, non-root Docker service, and an operator backup utility.
+
+**Upgrade from v1/v2:** back up the database first. Schema changes are additive. Existing agent tasks and application receipts remain. Legacy automatic submission without the agent workflow is deliberately converted to review mode; to enable automatic submission again, enable agents, configure authorized compatible employer boards, verify your profile and explicitly choose Auto. Resume changes invalidate prior generated evidence and requeue eligible tasks rather than losing tracker history.
+
+**Preflight versus external attempts:** a definitive preflight failure before any application POST returns the application to Ready, reports that nothing was sent, and allows another review. An ambiguous timeout or interrupted external attempt still requires verification with the employer and is never retried automatically.
+
+## Agentic workflow
 
 ```mermaid
 flowchart LR
@@ -26,11 +41,11 @@ Open **Agent mission control** after configuring your profile and preferences. E
 - **Screening memory:** reuses applicant-provided answers in the review packet, not in employer submissions. Unknown or ambiguous answers remain exceptions.
 - **Action policy:** independent controls govern authorized submission, with posting and profile snapshots, form restrictions and receipt checks. AI cannot call external actions itself.
 - **Mission control:** inspect each task's stages, evidence and reason; pause the queue, cancel waiting tasks or reevaluate stale packets. A request already sent to an employer cannot be recalled.
-- **Reliability:** persistent claims with expiring leases, limited retries, local fallback, per-account rolling 24-hour preparation and AI-call budgets, and rejection of stale packets. Restarts recover pending work.
+- **Reliability:** persistent claims with expiring leases, limited retries, local fallback, per-account rolling 24-hour preparation and shared AI-call budgets, and rejection of stale packets. Restarts recover pending work.
 - **Private intake:** receive normalized job alert records and recruiter response signals from a workflow you authorize. Confirm status signals before changing the tracker.
 - **Form assistant:** optional Chromium extension fills basic verified contact fields on recognized hosted job forms with one explicit click. It never submits forms.
 
-**Migration:** existing v1 installations retain their accounts, applications and settings; agent mode is opt-in. Back up your SQLite database before upgrading. Existing legacy Review/Autopilot mode remains available when agents are disabled.
+**Migration:** existing v1 installations retain their accounts, applications and settings; agent mode is opt-in. Back up your SQLite database before upgrading. Legacy Discovery/Review remains available when agents are disabled; automatic submission now requires the specialist agent workflow.
 
 **Reality check:** near-total preparation automation is the goal, not a measured guarantee. Automated submission is only available on explicitly authorized compatible employer integrations. Hosted forms, resume attachment, custom questions, legal consent, CAPTCHA, and final submission can still require your action. OpenApply does not scrape restricted job platforms or store their passwords.
 
@@ -38,7 +53,7 @@ Open **Agent mission control** after configuring your profile and preferences. E
 
 1. Upload a resume; verify your contact details and review extracted skills.
 2. Add target roles and locations. Set minimum fit, experience, discovery frequency and preparation budget.
-3. For AI evaluation and writing, configure `GROQ_API_KEY` and enable AI consent in preferences. Two model calls are typically needed per full packet; remaining work uses local matching when the daily budget is exhausted.
+3. For AI evaluation and writing, configure `GROQ_API_KEY` and enable AI consent in preferences. Two model calls are typically needed per full packet; remaining work uses local matching when the daily budget is exhausted. Manual drafts and optional AI resume extraction consume the same budget.
 4. Enable agents in Mission Control. Review queued packets or missing information. Use **Auto** only with documented employer authorization; the default workflow is review-first.
 5. To reduce repetitive form typing, copy the verified contact packet from Mission Control and use the extension below.
 
@@ -127,7 +142,7 @@ LEVER_BOARDS=your-employer-board
 AUTHORIZED_LEVER_BOARDS={"your-employer-board":"YOUR_AUTHORIZED_KEY"}
 ```
 
-Autopilot requires a confirmed candidate profile, selected authorized employer boards, explicit user opt-in, minimum match, compatible role/location/seniority, and a rolling 24-hour cap. The service refreshes a posting and rechecks policy before submission. It submits the candidate's original resume and confirmed basic contact details; generated application text and screening memories are **not** auto-submitted. No CAPTCHA bypass, arbitrary browser control, job-board password storage, or invented answers.
+Autopilot requires enabled specialist agents, a confirmed candidate profile, selected authorized employer boards, explicit user opt-in, evidence validation, minimum match, compatible role/location/seniority, and a rolling 24-hour cap. The service refreshes a posting and rechecks policy before submission. It submits the candidate's original resume and confirmed basic contact details; generated application text and screening memories are **not** auto-submitted. No CAPTCHA bypass, arbitrary browser control, job-board password storage, or invented answers.
 
 A successful submission requires a positive Lever application ID. Timeout or missing receipt changes the item to **Needs review**; the service never retries an ambiguous submission automatically. A manually updated tracker status is not a provider receipt. Employer-side submitted applications must be managed with the employer.
 
@@ -150,7 +165,7 @@ Single FastAPI ASGI service:
 - `apps/browser-helper/`: optional local Chromium extension
 - `apps/api/tests/`: local integration tests with mocked external services
 
-Two background loops (discovery and agent processing) run while the process is alive. Discovery intervals range from 6 to 48 hours. Manual scans have a two-minute per-account cooldown. Only opted-in users are scheduled; failures are recorded and sources retain bounded timeouts. A run saves at most five newly qualified applications, limited by user settings. No live Groq or employer tests occur in CI.
+Two background loops (discovery and agent processing) run while the process is alive. Discovery intervals range from 6 to 48 hours. Manual scans have a two-minute per-account cooldown. Only opted-in users are scheduled; failures are recorded and sources retain bounded timeouts. Legacy review mode saves at most five newly qualified applications; the agent queue uses the configured rolling preparation limit. CI uses isolated fixtures and never sends a live application or calls Groq. A separate Chromium browser smoke test exercises signup, resume upload, profile verification, local agent processing, private import, packet review, follow-up tracking and mobile navigation.
 
 **Score:** an explainable heuristic, not an ATS compatibility guarantee or calibrated chance of hire. It combines recognized skill coverage (60%), role alignment (25%), and location alignment (15%), with conservative seniority/location requirements for automation.
 
@@ -182,3 +197,59 @@ GitHub Actions runs the same checks and a Docker image build. API documentation 
 - Remotive public API: https://remotive.com/remote-jobs/api
 
 MIT License.
+
+
+## Production deployment checklist
+
+This is a self-hosted release candidate, not a managed high-availability SaaS service. It uses a single application process and private SQLite volume. Before exposing it outside localhost:
+
+1. Back up any existing database. Use a persistent private volume and ensure its directory is writable by the service account.
+2. Copy `.env.example` to `.env` and configure only providers you are permitted to use. Keep keys outside source control. Set `ENVIRONMENT=production` and `PUBLIC_ORIGIN=https://your-domain.example` exactly to your external HTTPS origin (no trailing slash). Terminate TLS at a trusted reverse proxy; do not expose the app port publicly if using the sample localhost binding.
+3. Set `REGISTRATION_MODE=invite` and a strong random `REGISTRATION_INVITE` of 20+ characters for initial onboarding, or `closed` after creating your account. The development default is open registration; production defaults to closed if unspecified. Rotate the invite after sharing. Email ownership is self-attested, not externally verified; do not expose unrestricted sign-up without appropriate operational controls.
+4. Run `docker compose up -d --build`. Confirm the container health and that a new account can complete onboarding. Keep the application worker running; deployment sleep/scale-to-zero suspends discovery.
+5. Configure a Groq key, grant candidate consent, test a single private import and review the packet. Verify source authorization and freshness. No live employer submission is part of the automated tests.
+6. Review the release checks before enabling automatic submission. Use the hosted form for any employer integration that has not been independently authorized and validated.
+
+### Operator backup (includes private data)
+
+From a local Python installation, use SQLite's online backup API instead of copying an active WAL database:
+
+```bash
+python scripts/backup.py data/openapply.sqlite3 backups/openapply-backup.sqlite3
+```
+
+For the default Compose volume:
+
+```bash
+docker compose exec openapply python scripts/backup.py /app/data/openapply.sqlite3 /app/data/openapply-backup.sqlite3
+docker compose cp openapply:/app/data/openapply-backup.sqlite3 ./openapply-backup.sqlite3
+```
+
+The script checks SQLite integrity and refuses to overwrite an existing backup. Backups contain personal data and password hashes. Encrypt and access-control them, retain only as long as needed, and remove temporary copies after verifying the protected backup. Restore only while the service is stopped, replace the database and remove obsolete WAL/SHM files before restarting with the original file ownership and permissions. The downloadable account export is not a complete DB restore.
+
+### Forgotten password (self-hosted operator recovery)
+
+There is no hosted email password-reset service. An authorized operator with direct access to the database can reset a user's password from an interactive local terminal:
+
+```bash
+python scripts/reset_password.py data/openapply.sqlite3 applicant@example.com
+# Docker: docker compose exec openapply python scripts/reset_password.py /app/data/openapply.sqlite3 applicant@example.com
+```
+
+The script prompts without echo, revokes sessions and the intake token, and pauses automation. The user must sign in and opt back in. Never run it on a database you do not administer.
+
+### Release checks
+
+```bash
+PYTHONPATH=apps/api python -m unittest discover -s apps/api/tests -v
+node --check apps/web/static/app.js
+node --test apps/browser-helper/popup.test.js apps/web/tests/render.test.js
+python -m compileall -q apps/api
+docker build -t openapply:test .
+# Optional: browser acceptance test (uses a temporary database and no live providers)
+pip install "playwright>=1.50,<2"
+python -m playwright install chromium
+python tests/browser_smoke.py
+```
+
+The test suite cannot guarantee universal compatibility, zero bugs, or real employer submission success. Live credentials and platform permissions must be verified by the operator. Report reproducible problems via GitHub Issues without sharing credentials, resumes, tokens or private application records.
