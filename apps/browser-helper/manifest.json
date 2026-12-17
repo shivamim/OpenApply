@@ -1,0 +1,8 @@
+{
+  "manifest_version": 3,
+  "name": "OpenApply Form Assistant",
+  "version": "2.0.0",
+  "description": "Fill basic contact details in supported hosted job forms on your instruction.",
+  "permissions": ["activeTab", "scripting"],
+  "action": {"default_popup": "popup.html", "default_title": "OpenApply"}
+}

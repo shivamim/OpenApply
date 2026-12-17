@@ -13,12 +13,12 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from . import db as storage
-from . import engine
+from . import engine, agent
 from .intelligence import extract_skills, match, resume_text, ai_skills
 from .sources import configured_sources
 
@@ -34,14 +34,14 @@ async def lifespan(app):
     if PRODUCTION and not os.getenv("PUBLIC_ORIGIN","").startswith("https://"):
         raise RuntimeError("Production requires HTTPS PUBLIC_ORIGIN")
     storage.init()
-    task=asyncio.create_task(engine.worker()) if os.getenv("ENABLE_WORKER","true")=="true" else None
+    tasks=[asyncio.create_task(engine.worker()),asyncio.create_task(agent.worker())] if os.getenv("ENABLE_WORKER","true")=="true" else []
     try:yield
     finally:
-        if task:
-            task.cancel()
+        for task in tasks:task.cancel()
+        for task in tasks:
             with suppress(asyncio.CancelledError):await task
 
-app=FastAPI(title="OpenApply",version="1.0.0",lifespan=lifespan,docs_url="/api/docs" if not PRODUCTION else None,redoc_url=None)
+app=FastAPI(title="OpenApply",version="2.0.0",lifespan=lifespan,docs_url="/api/docs" if not PRODUCTION else None,redoc_url=None)
 app.mount("/static",StaticFiles(directory=WEB),name="static")
 
 @app.middleware("http")
@@ -68,7 +68,7 @@ async def security_headers(request,call_next):
 @app.get("/",include_in_schema=False)
 def home():return FileResponse(WEB/"index.html")
 @app.get("/api/health")
-def health():return {"status":"ok","version":"1.0.0"}
+def health():return {"status":"ok","version":"2.0.0"}
 
 def password_hash(password,salt=None):
     salt=salt or secrets.token_bytes(16)
@@ -189,6 +189,10 @@ class Preferences(BaseModel):
     daily_limit:int=Field(3,ge=1,le=10)
     ai_consent:bool=False
     auto_boards:list[str]=Field(default_factory=list,max_length=30)
+    agentic_enabled:bool=False
+    agent_paused:bool=False
+    preparation_limit:int=Field(12,ge=1,le=30)
+    ai_budget:int=Field(24,ge=0,le=60)
     @field_validator("roles","locations")
     @classmethod
     def clean(cls,v):
@@ -225,6 +229,7 @@ async def upload_resume(file:UploadFile=File(...),user=Depends(session)):
     with storage.db() as con:
         con.execute("UPDATE users SET resume=?,resume_name=?,resume_text=?,profile=? WHERE id=?",(raw,filename,text,json.dumps(profile),user["id"]))
         con.execute("UPDATE applications SET draft='{}',status=CASE WHEN status='drafted' THEN 'ready' ELSE status END WHERE user_id=?",(user["id"],))
+        con.execute("DELETE FROM agent_tasks WHERE user_id=?",(user["id"],))
         storage.event(con,user["id"],"resume","Resume uploaded; verify profile before submission")
     return {"filename":filename,"skills":profile["skills"]}
 
@@ -233,6 +238,7 @@ def remove_resume(user=Depends(session)):
     profile,_=engine.user_data(user);profile["verified"]=False;profile["skills"]=[]
     with storage.db() as con:
         con.execute("UPDATE users SET resume=NULL,resume_name='',resume_text='',profile=? WHERE id=?",(json.dumps(profile),user["id"]))
+        con.execute("DELETE FROM agent_tasks WHERE user_id=?",(user["id"],))
         con.execute("UPDATE applications SET draft='{}',status=CASE WHEN status='drafted' THEN 'ready' ELSE status END WHERE user_id=?",(user["id"],))
     return {"ok":True}
 
@@ -240,7 +246,7 @@ def remove_resume(user=Depends(session)):
 def jobs(user=Depends(session),q:str=Query("",max_length=100),minimum:int=Query(0,ge=0,le=100),limit_:int=Query(100,alias="limit",ge=1,le=200)):
     profile,prefs=engine.user_data(user)
     with storage.db() as con:
-        rows=con.execute("SELECT j.*,a.status AS application_status,a.id AS application_id FROM jobs j LEFT JOIN applications a ON a.job_id=j.id AND a.user_id=? WHERE j.updated>=? ORDER BY j.updated DESC LIMIT 3000",(user["id"],storage.now()-14*86400)).fetchall()
+        rows=con.execute("SELECT j.*,a.status AS application_status,a.id AS application_id FROM jobs j LEFT JOIN applications a ON a.job_id=j.id AND a.user_id=? WHERE j.updated>=? AND (j.owner_id IS NULL OR j.owner_id=?) ORDER BY j.updated DESC LIMIT 3000",(user["id"],storage.now()-14*86400,user["id"])).fetchall()
     ranked=[]
     for row in rows:
         if q.casefold() not in (row["title"]+" "+row["company"]+" "+row["location"]).casefold():continue
@@ -256,7 +262,7 @@ async def scan(q:str=Query("",max_length=100),user=Depends(session)):
 @app.post("/api/applications/{job_id}")
 def save(job_id:int,user=Depends(session)):
     with storage.db() as con:
-        if not con.execute("SELECT 1 FROM jobs WHERE id=?",(job_id,)).fetchone():raise HTTPException(404,"Job not found")
+        if not con.execute("SELECT 1 FROM jobs WHERE id=? AND (owner_id IS NULL OR owner_id=?)",(job_id,user["id"])).fetchone():raise HTTPException(404,"Job not found")
         item=engine.ensure_application(con,user["id"],job_id)
     return {"id":item["id"],"status":item["status"]}
 
@@ -308,7 +314,7 @@ def activity(user=Depends(session)):
 def stats(user=Depends(session)):
     with storage.db() as con:
         counts={r["status"]:r["n"] for r in con.execute("SELECT status,COUNT(*) AS n FROM applications WHERE user_id=? GROUP BY status",(user["id"],))}
-        return {"jobs":con.execute("SELECT COUNT(*) FROM jobs WHERE updated>=?",(storage.now()-14*86400,)).fetchone()[0],"tracked":sum(counts.values()),"statuses":counts}
+        return {"jobs":con.execute("SELECT COUNT(*) FROM jobs WHERE updated>=? AND (owner_id IS NULL OR owner_id=?)",(storage.now()-14*86400,user["id"])).fetchone()[0],"tracked":sum(counts.values()),"statuses":counts}
 
 class DeleteAccount(BaseModel):
     password:str=Field(min_length=10,max_length=128)
@@ -319,6 +325,204 @@ def delete_account(body:DeleteAccount,response:Response,user=Depends(session)):
     with storage.db() as con:
         if con.execute("SELECT 1 FROM applications WHERE user_id=? AND status='submitting'",(user["id"],)).fetchone():
             raise HTTPException(409,"Wait until the active submission has completed")
+        con.execute("DELETE FROM applications WHERE user_id=?",(user["id"],))
+        con.execute("DELETE FROM jobs WHERE owner_id=?",(user["id"],))
         con.execute("DELETE FROM users WHERE id=?",(user["id"],))
     response.delete_cookie(COOKIE,path="/",secure=PRODUCTION,samesite="strict")
+    return {"ok":True}
+
+# Agent mission control and private integration intake.
+@app.get("/api/agents")
+def agents(user=Depends(session)):
+    uid=user["id"];_,prefs=engine.user_data(user)
+    with storage.db() as con:
+        rows=con.execute("""SELECT t.*,a.status AS application_status,a.receipt,j.title,j.company,j.url,j.id AS job_id
+          FROM agent_tasks t JOIN applications a ON a.id=t.application_id JOIN jobs j ON j.id=a.job_id
+          WHERE t.user_id=? ORDER BY CASE t.state WHEN 'needs_input' THEN 0 WHEN 'ready' THEN 1 WHEN 'running' THEN 2 WHEN 'retry' THEN 3 WHEN 'queued' THEN 4 ELSE 5 END,t.updated DESC LIMIT 150""",(uid,)).fetchall()
+        tasks=[]
+        for row in rows:
+            data={k:row[k] for k in row.keys() if k not in {"lease_token","snapshot","assessment","packet"}}
+            data["assessment"]=json.loads(row["assessment"])
+            data["packet"]=json.loads(row["packet"])
+            data["has_packet"]=bool(data["packet"])
+            _,j=engine.application_job(con,uid,row["application_id"])
+            data["stale"]=bool(row["snapshot"] and agent.snapshot(user,j)!=row["snapshot"])
+            if data["stale"]:
+                # Do not expose old applicant evidence as current after profile/resume/policy changes.
+                data["assessment"]={};data["packet"]={};data["has_packet"]=False
+            tasks.append(data)
+        counts={r["state"]:r["n"] for r in con.execute("SELECT state,COUNT(*) AS n FROM agent_tasks WHERE user_id=? GROUP BY state",(uid,))}
+        signals=[dict(r) for r in con.execute("""SELECT s.*,j.title,j.company FROM response_signals s JOIN applications a ON a.id=s.application_id JOIN jobs j ON j.id=a.job_id WHERE s.user_id=? AND s.state='pending' ORDER BY s.created DESC LIMIT 80""",(uid,))]
+        return {"tasks":tasks,"counts":counts,"ai_used":agent.usage(con,uid),"ai_budget":prefs["ai_budget"],
+                "prepared_today":con.execute("SELECT COUNT(*) FROM agent_tasks WHERE user_id=? AND created>=?",(uid,storage.now()-86400)).fetchone()[0],
+                "preparation_limit":prefs["preparation_limit"],"intake_configured":bool(con.execute("SELECT 1 FROM intake_keys WHERE user_id=?",(uid,)).fetchone()),"signals":signals}
+
+@app.get("/api/agents/{task_id}/timeline")
+def timeline(task_id:int,user=Depends(session)):
+    with storage.db() as con:
+        if not con.execute("SELECT 1 FROM agent_tasks WHERE user_id=? AND id=?",(user["id"],task_id)).fetchone():raise HTTPException(404,"Task not found")
+        return [dict(r) for r in con.execute("SELECT stage,state,detail,created FROM agent_events WHERE user_id=? AND task_id=? ORDER BY id DESC LIMIT 100",(user["id"],task_id))]
+
+@app.post("/api/agents/queue/{app_id}")
+def agent_queue(app_id:int,user=Depends(session)):
+    limit(f"queue:{user['id']}",60,3600)
+    _,prefs=engine.user_data(user)
+    with storage.db() as con:
+        con.execute("BEGIN IMMEDIATE")
+        item,_=engine.application_job(con,user["id"],app_id)
+        if not item:raise HTTPException(404,"Application not found")
+        if not agent.enqueue(con,user["id"],app_id,prefs):raise HTTPException(422,"Enable agents, check your preparation budget, or rerun an existing task")
+    return {"queued":True}
+
+@app.post("/api/agents/{task_id}/rerun")
+def agent_rerun(task_id:int,user=Depends(session)):
+    limit(f"rerun:{user['id']}",30,3600)
+    _,prefs=engine.user_data(user)
+    with storage.db() as con:
+        con.execute("BEGIN IMMEDIATE")
+        try:agent.requeue(con,user["id"],task_id,prefs)
+        except ValueError as exc:raise HTTPException(422,str(exc)) from None
+    return {"queued":True}
+
+class Pause(BaseModel):
+    paused:bool
+@app.post("/api/agents/pause")
+def agent_pause(body:Pause,user=Depends(session)):
+    with storage.db() as con:
+        con.execute("BEGIN IMMEDIATE")
+        latest=con.execute("SELECT * FROM users WHERE id=?",(user["id"],)).fetchone()
+        _,prefs=engine.user_data(latest)
+        prefs["agent_paused"]=body.paused
+        con.execute("UPDATE users SET preferences=? WHERE id=?",(json.dumps(prefs),user["id"]))
+        storage.event(con,user["id"],"agent","Agent queue paused" if body.paused else "Agent queue resumed")
+    return {"paused":body.paused}
+
+@app.post("/api/agents/{task_id}/cancel")
+def agent_cancel(task_id:int,user=Depends(session)):
+    with storage.db() as con:
+        con.execute("BEGIN IMMEDIATE")
+        task=con.execute("SELECT * FROM agent_tasks WHERE id=? AND user_id=?",(task_id,user["id"])).fetchone()
+        if not task:raise HTTPException(404,"Task not found")
+        if task["state"] not in {"queued","retry"}:raise HTTPException(409,"Only waiting tasks can be cancelled; pause to prevent later stages")
+        con.execute("UPDATE agent_tasks SET state='cancelled',reason='Cancelled by user',lease_token='',lease_until=0,updated=? WHERE id=?",(storage.now(),task_id))
+        agent.event(con,task,task["stage"],"cancelled","Cancelled by user")
+    return {"cancelled":True}
+
+@app.get("/api/agents/{task_id}/packet")
+def agent_download(task_id:int,user=Depends(session)):
+    from .packet import archive
+    with storage.db() as con:
+        task=con.execute("SELECT * FROM agent_tasks WHERE user_id=? AND id=?",(user["id"],task_id)).fetchone()
+        if not task:raise HTTPException(404,"Task not found")
+        _,job=engine.application_job(con,user["id"],task["application_id"])
+        if not user["resume"] or not json.loads(task["packet"]) or task["snapshot"]!=agent.snapshot(user,job):
+            raise HTTPException(409,"Packet not ready or stale; reevaluate first")
+        contents=archive(user,task,job)
+    return StreamingResponse(contents,media_type="application/zip",headers={"Content-Disposition":f'attachment; filename="openapply-packet-{task_id}.zip"'})
+
+@app.get("/api/profile/fill")
+def fill_profile(user=Depends(session)):
+    profile,_=engine.user_data(user)
+    if not profile["verified"]:raise HTTPException(422,"Confirm your basic contact details in Career profile first")
+    # No passwords, tokens, sensitive screening details, or other profile information.
+    return {"version":1,"name":user["name"],"email":user["email"],"phone":profile["phone"]}
+
+@app.post("/api/intake/key")
+def intake_key(user=Depends(session)):
+    limit(f"intake-rotate:{user['id']}",5,3600)
+    token=secrets.token_urlsafe(40)
+    with storage.db() as con:
+        con.execute("INSERT INTO intake_keys(user_id,token_hash,created) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET token_hash=excluded.token_hash,created=excluded.created",(user["id"],token_hash(token),storage.now()))
+    return {"token":token,"note":"Copy once; rotating revokes the previous token"}
+
+@app.delete("/api/intake/key")
+def revoke_intake(user=Depends(session)):
+    with storage.db() as con:con.execute("DELETE FROM intake_keys WHERE user_id=?",(user["id"],))
+    return {"revoked":True}
+
+def intake_user(request:Request):
+    auth=request.headers.get("Authorization","")
+    if not auth.startswith("Bearer ") or len(auth)>150:raise HTTPException(401,"Intake token required")
+    with storage.db() as con:
+        user=con.execute("SELECT u.* FROM intake_keys k JOIN users u ON u.id=k.user_id WHERE k.token_hash=?",(token_hash(auth[7:]),)).fetchone()
+    if not user:raise HTTPException(401,"Invalid intake token")
+    return user
+
+class IntakeJob(BaseModel):
+    channel:Literal["LinkedIn alert","Naukri alert","Indeed alert","Authorized feed"]
+    title:str=Field(min_length=2,max_length=300)
+    company:str=Field(min_length=1,max_length=200)
+    location:str=Field(min_length=1,max_length=300)
+    remote:bool=False
+    description:str=Field("",max_length=24000)
+    url:str=Field(min_length=10,max_length=1500)
+    published:str=Field("",max_length=80)
+
+def clean_intake_url(raw,channel):
+    from urllib.parse import urlsplit,urlunsplit,parse_qsl,urlencode
+    u=urlsplit(raw)
+    allowed={"LinkedIn alert":("linkedin.com",),"Naukri alert":("naukri.com",),"Indeed alert":("indeed.com","indeed.co.in")}
+    host=u.hostname or ""
+    if u.scheme!="https" or u.username or u.password or u.port not in (None,443) or not re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}",host):raise ValueError("Use a direct HTTPS employer or job-board link")
+    if channel in allowed and not any(host==d or host.endswith("."+d) for d in allowed[channel]):raise ValueError("The link does not match the alert source")
+    query=urlencode([(k,v) for k,v in parse_qsl(u.query) if k in {"jk","jobId","job_id","gh_jid"} and re.fullmatch(r"[A-Za-z0-9_-]{1,120}",v)])
+    return urlunsplit(("https",host,u.path,query,""))
+
+class IntakeBatch(BaseModel):
+    jobs:list[IntakeJob]=Field(min_length=1,max_length=20)
+@app.post("/api/intake/jobs")
+def import_alerts(body:IntakeBatch,user=Depends(intake_user)):
+    from .sources import normalized
+    limit(f"intake:{user['id']}",60,3600)
+    prof,prefs=engine.user_data(user)
+    saved=0;queued=0
+    with storage.db() as con:
+        con.execute("BEGIN IMMEDIATE")
+        for item in body.jobs:
+            try:link=clean_intake_url(item.url,item.channel)
+            except ValueError as exc:raise HTTPException(422,str(exc)) from None
+            key=hashlib.sha256(f"{user['id']}:{link}".encode()).hexdigest()
+            job=normalized("Intake: "+item.channel,"",key,item.title,item.company,item.location,item.remote,item.description,link,item.published)
+            if not job:raise HTTPException(422,"Invalid imported job")
+            # User-owned records are invisible to all other accounts, including direct ID access.
+            job["owner_id"]=user["id"];engine.save_job(con,job);saved+=1
+            jid=con.execute("SELECT id FROM jobs WHERE external_key=?",(job["external_key"],)).fetchone()[0]
+            result=match(job,prof,prefs)
+            if prefs["mode"] in {"review","auto"} and prefs["agentic_enabled"] and not prefs["agent_paused"] and user["resume_text"] and result["eligible"] and result["score"]>=prefs["min_match"]:
+                existing=con.execute("SELECT 1 FROM applications WHERE user_id=? AND job_id=?",(user["id"],jid)).fetchone()
+                a=engine.ensure_application(con,user["id"],jid,"ready")
+                if agent.enqueue(con,user["id"],a["id"],prefs):queued+=1
+                elif not existing:con.execute("DELETE FROM applications WHERE id=?",(a["id"],))
+        storage.event(con,user["id"],"intake",f"Imported {saved} private job alert records; {queued} agent tasks queued")
+    return {"accepted":saved,"queued":queued}
+
+class Signal(BaseModel):
+    event_id:str=Field(min_length=1,max_length=200)
+    application_id:int=Field(gt=0)
+    kind:Literal["recruiter_response","interview","offer","rejected"]
+    summary:str=Field(min_length=1,max_length=1500)
+@app.post("/api/intake/signal")
+def import_signal(body:Signal,user=Depends(intake_user)):
+    limit(f"signals:{user['id']}",60,3600)
+    with storage.db() as con:
+        item,_=engine.application_job(con,user["id"],body.application_id)
+        if not item:raise HTTPException(404,"Application not found")
+        cur=con.execute("INSERT OR IGNORE INTO response_signals(user_id,application_id,event_key,kind,summary,created) VALUES(?,?,?,?,?,?)",
+                        (user["id"],body.application_id,token_hash(body.event_id),body.kind,body.summary,storage.now()))
+    return {"accepted":bool(cur.rowcount)}
+
+class SignalAction(BaseModel):
+    accept:bool
+@app.post("/api/intake/signal/{signal_id}")
+def resolve_signal(signal_id:int,body:SignalAction,user=Depends(session)):
+    with storage.db() as con:
+        con.execute("BEGIN IMMEDIATE")
+        sig=con.execute("SELECT * FROM response_signals WHERE id=? AND user_id=? AND state='pending'",(signal_id,user["id"])).fetchone()
+        if not sig:raise HTTPException(404,"Signal not found")
+        app,_=engine.application_job(con,user["id"],sig["application_id"])
+        if body.accept and app["status"]=="submitting":raise HTTPException(409,"Submission is still in progress")
+        if body.accept and sig["kind"] in {"interview","offer","rejected"}:
+            con.execute("UPDATE applications SET status=?,updated=? WHERE id=? AND user_id=?",(sig["kind"],storage.now(),app["id"],user["id"]))
+        con.execute("UPDATE response_signals SET state=? WHERE id=?",("accepted" if body.accept else "dismissed",signal_id))
+        storage.event(con,user["id"],"response","Recruiter signal confirmed" if body.accept else "Recruiter signal dismissed")
     return {"ok":True}
