@@ -19,4 +19,6 @@ jobs:
       - run: PYTHONPATH=apps/api python -m unittest discover -s apps/api/tests -v
       - run: python -m compileall -q apps/api
       - run: node --check apps/web/static/app.js
+      - run: node --check apps/browser-helper/popup.js
+      - run: node --test apps/browser-helper/popup.test.js
       - run: docker build -t openapply:test .

@@ -41,6 +41,42 @@ CREATE TABLE IF NOT EXISTS events(
 CREATE TABLE IF NOT EXISTS auth_attempts(
  key TEXT PRIMARY KEY, hits INTEGER NOT NULL, expires INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS agent_tasks(
+ id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ application_id INTEGER NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+ stage TEXT NOT NULL DEFAULT 'evaluate', state TEXT NOT NULL DEFAULT 'queued',
+ assessment TEXT NOT NULL DEFAULT '{}', packet TEXT NOT NULL DEFAULT '{}',
+ snapshot TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
+ attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0,
+ lease_until INTEGER NOT NULL DEFAULT 0, lease_token TEXT NOT NULL DEFAULT '',
+ created INTEGER NOT NULL, updated INTEGER NOT NULL,
+ UNIQUE(user_id,application_id)
+);
+CREATE TABLE IF NOT EXISTS agent_events(
+ id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ task_id INTEGER NOT NULL REFERENCES agent_tasks(id) ON DELETE CASCADE,
+ stage TEXT NOT NULL, state TEXT NOT NULL, detail TEXT NOT NULL, created INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_ai_usage(
+ id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ created INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS intake_keys(
+ user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+ token_hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS response_signals(
+ id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ application_id INTEGER NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+ event_key TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL,
+ state TEXT NOT NULL DEFAULT 'pending', created INTEGER NOT NULL,
+ UNIQUE(user_id,event_key)
+);
+CREATE INDEX IF NOT EXISTS idx_response_user ON response_signals(user_id,state,created);
+CREATE INDEX IF NOT EXISTS idx_agent_due ON agent_tasks(state,next_at);
+CREATE INDEX IF NOT EXISTS idx_agent_user ON agent_tasks(user_id,updated);
+CREATE INDEX IF NOT EXISTS idx_agent_events ON agent_events(user_id,task_id,created);
+CREATE INDEX IF NOT EXISTS idx_agent_ai_usage ON agent_ai_usage(user_id,created);
 CREATE INDEX IF NOT EXISTS idx_jobs_updated ON jobs(updated);
 CREATE INDEX IF NOT EXISTS idx_apps_user ON applications(user_id,updated);
 CREATE INDEX IF NOT EXISTS idx_events_user ON events(user_id,created);
@@ -68,6 +104,11 @@ def init():
     with db() as con:
         con.execute("PRAGMA journal_mode=WAL")
         con.executescript(SCHEMA)
+        # Additive migration from v1; public provider jobs retain NULL owner.
+        columns={r["name"] for r in con.execute("PRAGMA table_info(jobs)")}
+        if "owner_id" not in columns:
+            con.execute("ALTER TABLE jobs ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_jobs_owner ON jobs(owner_id,updated)")
         if os.name != "nt":
             os.chmod(DB_PATH, 0o600)
 

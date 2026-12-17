@@ -11,7 +11,8 @@ from .intelligence import match, create_draft
 
 DEFAULT_PREFS={"roles":["AI Engineer","Data Analyst","Data Scientist"],"locations":["India","Remote"],"remote_only":False,
                "experience_level":"junior","min_match":65,"schedule":False,"interval_hours":12,
-               "mode":"discover","daily_limit":3,"ai_consent":False,"auto_boards":[]}
+               "mode":"discover","daily_limit":3,"ai_consent":False,"auto_boards":[],
+               "agentic_enabled":False,"agent_paused":False,"preparation_limit":12,"ai_budget":24}
 DEFAULT_PROFILE={"phone":"","skills":[],"verified":False,"answers":{}}
 
 def user_data(user):
@@ -77,7 +78,7 @@ async def prepare(user_id,app_id):
         con.execute("UPDATE applications SET draft=?,status='drafted',updated=? WHERE user_id=? AND id=? AND status IN ('saved','ready','drafted')",(json.dumps(result),storage.now(),user_id,app_id))
     return result
 
-async def submit(user_id,app_id,automatic=False):
+async def submit(user_id,app_id,automatic=False,agent_snapshot=None):
     """Only Lever's authorized employer Postings API; no generic browser submission."""
     with storage.db() as con:
         con.execute("BEGIN IMMEDIATE")
@@ -91,7 +92,7 @@ async def submit(user_id,app_id,automatic=False):
             raise ValueError("Confirm your name, phone, email and resume in Career profile")
         if automatic:
             m=match(job,prof,prefs)
-            if prefs["mode"]!="auto" or job["board"] not in prefs["auto_boards"] or not m["eligible"] or m["score"]<prefs["min_match"]:
+            if prefs["mode"]!="auto" or prefs.get("agent_paused") or job["board"] not in prefs["auto_boards"] or not m["eligible"] or m["score"]<prefs["min_match"]:
                 raise ValueError("Autopilot policy does not allow this job")
         count=con.execute("SELECT COUNT(*) FROM applications WHERE user_id=? AND attempt_at>=?",(user_id,storage.now()-86400)).fetchone()[0]
         if count>=prefs["daily_limit"]:raise ValueError("24-hour submission limit reached")
@@ -118,8 +119,11 @@ async def submit(user_id,app_id,automatic=False):
                 latest_profile,latest_prefs=user_data(latest)
                 if not latest_profile["verified"] or latest["resume"]!=user["resume"] or latest["name"]!=user["name"] or latest_profile["phone"]!=prof["phone"]:
                     raise ValueError("Applicant profile changed")
-                if automatic and (latest_prefs["mode"]!="auto" or job["board"] not in latest_prefs["auto_boards"] or not match(fresh,latest_profile,latest_prefs)["eligible"] or match(fresh,latest_profile,latest_prefs)["score"]<latest_prefs["min_match"]):
+                if automatic and (latest_prefs["mode"]!="auto" or latest_prefs.get("agent_paused") or job["board"] not in latest_prefs["auto_boards"] or not match(fresh,latest_profile,latest_prefs)["eligible"] or match(fresh,latest_profile,latest_prefs)["score"]<latest_prefs["min_match"]):
                     raise ValueError("Autopilot policy changed")
+            if agent_snapshot:
+                from .agent import snapshot
+                if snapshot(latest,fresh)!=agent_snapshot:raise ValueError("Agent evidence is stale; posting or policy changed")
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}",job["external_id"]):raise ValueError("Invalid posting identifier")
             # No generated text, fabricated answers, demographic answers, or invented consent.
             # Custom required questions are not auto-filled. The employer must configure a basic form.
@@ -159,15 +163,22 @@ async def run_cycle(user_id, query=None, manual=False):
         # Queue only matching jobs fetched in this run, never forgotten stale jobs.
         ranked=sorted(((match(j,prof,prefs),j) for j in jobs),key=lambda a:a[0]["score"],reverse=True)
         queued=[]
-        if prefs["mode"] in {"review","auto"} and user["resume_text"]:
+        if prefs["mode"] in {"review","auto"} and user["resume_text"] and not prefs.get("agent_paused"):
             for result,job in ranked:
-                if len(queued)>=min(5,prefs["daily_limit"]):break
+                if len(queued)>=(prefs["preparation_limit"] if prefs["agentic_enabled"] else min(5,prefs["daily_limit"])):break
                 if result["score"]<prefs["min_match"] or not result["eligible"]:continue
                 jid=con.execute("SELECT id FROM jobs WHERE external_key=?",(job["external_key"],)).fetchone()[0]
                 if con.execute("SELECT 1 FROM applications WHERE user_id=? AND job_id=?",(user_id,jid)).fetchone():continue
                 item=ensure_application(con,user_id,jid,"ready")
+                if prefs["agentic_enabled"]:
+                    from .agent import enqueue
+                    if not enqueue(con,user["id"],item["id"],prefs):
+                        con.execute("DELETE FROM applications WHERE id=?",(item["id"],));break
                 queued.append((item["id"],job))
     submitted=0
+    if prefs["agentic_enabled"]:
+        # Persisted independent worker executes specialist agents; discovery returns promptly.
+        return {"found":len(jobs),"queued":len(queued),"submitted":0,"errors":errors}
     for app_id,job in queued:
         if prefs["ai_consent"] and os.getenv("GROQ_API_KEY"):
             try:await prepare(user_id,app_id)

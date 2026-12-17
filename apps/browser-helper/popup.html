@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OpenApply</title><link rel="stylesheet" href="popup.css"></head>
+<body><main>
+<p class="brand">OpenApply <span>FORM ASSISTANT</span></p>
+<h1>Skip repetitive typing.</h1>
+<p>Copy your verified contact packet from Mission Control and paste it here. Only use this on forms where assisted entry is permitted.</p>
+<label for="packet">Contact packet</label>
+<textarea id="packet" rows="5" placeholder='{"version":1,"name":"…","email":"…","phone":"…"}' spellcheck="false"></textarea>
+<button id="fill">Fill empty contact fields</button>
+<p id="status" role="status" aria-live="polite"></p>
+<p class="small">Only basic contact fields. Review the form, attach your resume and submit yourself. No stored credentials, remote requests, or automated submission.</p>
+</main><script src="popup.js"></script></body></html>

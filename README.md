@@ -1,6 +1,77 @@
 # OpenApply
 
-A private, self-hosted career workspace that discovers jobs, ranks opportunities, builds application drafts and manages a review or authorized submission queue. OpenApply uses Groq-hosted open-weight models for optional AI assistance; it is not a universal job-board bot.
+A private, self-hosted agentic career workspace that discovers opportunities, evaluates evidence, prepares application packets, manages exceptions and executes authorized submissions. OpenApply uses Groq-hosted open-weight models for optional AI assistance, with deterministic action policy and a durable SQLite queue.
+
+## Agentic workflow (v2)
+
+```mermaid
+flowchart LR
+    A[Scheduled discovery or private job alert] --> B[Role, skill and location policy]
+    B --> C[Evidence evaluator]
+    C --> D[Application packet specialist]
+    D --> E[Independent action policy]
+    E -->|Allowed employer integration| F[Receipt-checked submission]
+    E -->|Hosted form| G[Ready for review]
+    E -->|Unknown eligibility or answer| H[Exception inbox]
+    F --> I[Application tracker]
+    G --> I
+    H --> I
+    J[Recruiter response intake] --> I
+```
+
+Open **Agent mission control** after configuring your profile and preferences. Enable agents, optionally consent to Groq processing, and choose Review Queue first. The scheduler searches configured sources, queues qualifying opportunities and the background worker advances each persisted specialist stage. No open browser is needed for discovery and preparation while the server is running.
+
+- **Evidence evaluator:** compares exact excerpts from the job description and resume, surfaces required/preferred criteria, missing evidence, and uncertain eligibility. Exact quotes are validated, but do not establish semantic entailment.
+- **Application packet specialist:** assembles a ZIP containing the original resume, an extractive DOCX highlighting relevant source text, evidence and screening review, optional AI cover letter, recruiter draft and interview practice questions. Generated narratives require review; they are never auto-submitted.
+- **Screening memory:** reuses applicant-provided answers in the review packet, not in employer submissions. Unknown or ambiguous answers remain exceptions.
+- **Action policy:** independent controls govern authorized submission, with posting and profile snapshots, form restrictions and receipt checks. AI cannot call external actions itself.
+- **Mission control:** inspect each task's stages, evidence and reason; pause the queue, cancel waiting tasks or reevaluate stale packets. A request already sent to an employer cannot be recalled.
+- **Reliability:** persistent claims with expiring leases, limited retries, local fallback, per-account rolling 24-hour preparation and AI-call budgets, and rejection of stale packets. Restarts recover pending work.
+- **Private intake:** receive normalized job alert records and recruiter response signals from a workflow you authorize. Confirm status signals before changing the tracker.
+- **Form assistant:** optional Chromium extension fills basic verified contact fields on recognized hosted job forms with one explicit click. It never submits forms.
+
+**Migration:** existing v1 installations retain their accounts, applications and settings; agent mode is opt-in. Back up your SQLite database before upgrading. Existing legacy Review/Autopilot mode remains available when agents are disabled.
+
+**Reality check:** near-total preparation automation is the goal, not a measured guarantee. Automated submission is only available on explicitly authorized compatible employer integrations. Hosted forms, resume attachment, custom questions, legal consent, CAPTCHA, and final submission can still require your action. OpenApply does not scrape restricted job platforms or store their passwords.
+
+### Set up agent budgets and preferences
+
+1. Upload a resume; verify your contact details and review extracted skills.
+2. Add target roles and locations. Set minimum fit, experience, discovery frequency and preparation budget.
+3. For AI evaluation and writing, configure `GROQ_API_KEY` and enable AI consent in preferences. Two model calls are typically needed per full packet; remaining work uses local matching when the daily budget is exhausted.
+4. Enable agents in Mission Control. Review queued packets or missing information. Use **Auto** only with documented employer authorization; the default workflow is review-first.
+5. To reduce repetitive form typing, copy the verified contact packet from Mission Control and use the extension below.
+
+### Private job alert and recruiter response intake
+
+If you already receive alerts from LinkedIn, Naukri, Indeed or a permitted feed, create a private integration token under Mission Control. Configure your own n8n, email or other authorized workflow to normalize alert content and POST it to your instance. No Gmail/Outlook account connection is built in; the workflow is configured separately. Use direct HTTPS posting URLs and never send inbox credentials or full email content. Tokens are hashed at rest; rotating the key revokes the previous one. For remote workflows, use an HTTPS deployment and a securely stored token.
+
+```bash
+curl -X POST http://localhost:8000/api/intake/jobs \
+  -H "Authorization: Bearer $OPENAPPLY_INTAKE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"jobs":[{"channel":"LinkedIn alert","title":"Junior Data Analyst","company":"Example employer","location":"India","remote":false,"description":"Python, SQL and Excel skills","url":"https://www.linkedin.com/jobs/view/123456789"}]}'
+```
+
+Use `channel` values `LinkedIn alert`, `Naukri alert`, `Indeed alert` or `Authorized feed`. The intake validates and deduplicates records per account; it never fetches the pasted URL. Eligible records can enter the same agent queue.
+
+```bash
+curl -X POST http://localhost:8000/api/intake/signal \
+  -H "Authorization: Bearer $OPENAPPLY_INTAKE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"event_id":"unique-message-id","application_id":42,"kind":"interview","summary":"Recruiter invited applicant to interview."}'
+```
+
+The application ID must belong to the authenticated account. Signal kinds: `recruiter_response`, `interview`, `offer`, `rejected`. Repeated message IDs are ignored. Signals must be confirmed in Mission Control; they do not send replies or book interviews.
+
+### Install the optional form assistant
+
+1. In Chrome or Edge, open the extensions manager and enable Developer mode.
+2. Select **Load unpacked** and choose the repository's `apps/browser-helper` directory.
+3. Open a permitted application form on a recognized Lever, Greenhouse or Ashby hosted page. Copy your contact packet from Mission Control, open the extension, paste and click **Fill empty contact fields**.
+4. Verify all details, especially split first/last names, manually attach your resume and handle all remaining questions and submission.
+
+The extension uses only temporary active-tab and scripting permissions. It does not persist the packet, access other tabs, request network resources, change nonempty fields, or click submit. Custom/embedded forms may not be recognized; use manual entry in that case.
 
 ## Quick start
 
@@ -72,10 +143,14 @@ Single FastAPI ASGI service:
 - `sources.py`: five independent source adapters, bounded requests, normalization and deduplication
 - `intelligence.py`: deterministic fit assessment, resume parsing, Groq structured draft validation
 - `engine.py`: schedule claims, review queue, consent gates, authorized submission, receipts, activity
+- `agent.py`: durable staged workflow, leases, policy, retries and budgets
+- `agent_ai.py`: model-assisted evidence evaluation and draft generation
+- `packet.py`: private, local ZIP and extractive DOCX generation
 - `apps/web/static/`: responsive web client; no frontend build step
+- `apps/browser-helper/`: optional local Chromium extension
 - `apps/api/tests/`: local integration tests with mocked external services
 
-A single scheduler runs while the process is alive. Discovery intervals range from 6 to 48 hours. Manual scans have a two-minute per-account cooldown. Only opted-in users are scheduled; failures are recorded and sources retain bounded timeouts. A run saves at most five newly qualified applications, limited by user settings. No live Groq or employer tests occur in CI.
+Two background loops (discovery and agent processing) run while the process is alive. Discovery intervals range from 6 to 48 hours. Manual scans have a two-minute per-account cooldown. Only opted-in users are scheduled; failures are recorded and sources retain bounded timeouts. A run saves at most five newly qualified applications, limited by user settings. No live Groq or employer tests occur in CI.
 
 **Score:** an explainable heuristic, not an ATS compatibility guarantee or calibrated chance of hire. It combines recognized skill coverage (60%), role alignment (25%), and location alignment (15%), with conservative seniority/location requirements for automation.
 
