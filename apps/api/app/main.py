@@ -11,10 +11,9 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, create_engine, select, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
-
 log=logging.getLogger('openapply')
 DATABASE_URL=os.getenv('DATABASE_URL','sqlite:///./openapply.db')
-if DATABASE_URL.startswith('postgres://'): DATABASE_URL='postgresql://'+DATABASE_URL[len('postgres://'):]
+if DATABASE_URL.startswith('postgres://'):DATABASE_URL='postgresql://'+DATABASE_URL[len('postgres://'):]
 engine=create_engine(DATABASE_URL,connect_args={'check_same_thread':False} if DATABASE_URL.startswith('sqlite') else {},pool_pre_ping=True)
 SessionLocal=sessionmaker(engine,expire_on_commit=False)
 class Base(DeclarativeBase):pass
@@ -96,8 +95,7 @@ def ensure_profile(db:Session,user:str)->Profile:
  if not p:
   p=Profile(user_id=user,preferences=Preferences().model_dump_json());db.add(p);db.commit();db.refresh(p)
  return p
-def profile_dict(p:Profile)->dict:
- return {'name':p.name,'email':p.email,'resume_filename':p.resume_filename,'resume_preview':p.resume_text[:1200],'skills':json.loads(p.skills),'preferences':json.loads(p.preferences)}
+def profile_dict(p:Profile)->dict:return {'name':p.name,'email':p.email,'resume_filename':p.resume_filename,'resume_preview':p.resume_text[:1200],'skills':json.loads(p.skills),'preferences':json.loads(p.preferences)}
 @app.get('/health')
 def health():return {'status':'ok','service':'openapply'}
 @app.get('/me')
@@ -157,8 +155,7 @@ async def discover_jobs(user:User,db:DB,query:str=Query('data',min_length=2,max_
 def match_score(job:Job,p:Profile)->dict:
  skills=json.loads(p.skills);prefs=json.loads(p.preferences);searchable=f'{job.title} {job.description}'.lower();matched=[s for s in skills if s.lower() in searchable];skill_score=len(matched)/max(len(skills),1)*60;roles=prefs.get('roles',[]);title=job.title.lower();title_match=any(r.lower() in title or len(set(r.lower().split())&set(title.split()))>=2 for r in roles);role_score=25 if title_match else 0;locations=prefs.get('locations',[]);loc_score=15 if (job.remote and 'remote' in [x.lower() for x in locations]) or any(x.lower() in job.location.lower() for x in locations if x.lower()!='remote') else 0
  return {'score':round(min(100,skill_score+role_score+loc_score)),'matched_skills':matched,'reasons':[f'{len(matched)} resume skills mentioned','Target role match' if title_match else 'Role differs from preferences','Location preference match' if loc_score else 'Check location eligibility']}
-def job_dict(j:Job,p:Profile,app_status:str|None=None)->dict:
- return {'id':j.id,'title':j.title,'company':j.company,'location':j.location,'url':j.url,'source':j.source,'description':j.description[:1800],'remote':j.remote,'published_at':j.published_at,'match':match_score(j,p),'application_status':app_status}
+def job_dict(j:Job,p:Profile,app_status:str|None=None)->dict:return {'id':j.id,'title':j.title,'company':j.company,'location':j.location,'url':j.url,'source':j.source,'description':j.description[:1800],'remote':j.remote,'published_at':j.published_at,'match':match_score(j,p),'application_status':app_status}
 @app.get('/jobs')
 def list_jobs(user:User,db:DB,limit:int=Query(80,ge=1,le=200),min_score:int=Query(0,ge=0,le=100)):
  p=ensure_profile(db,user);jobs=db.scalars(select(Job).order_by(Job.discovered_at.desc()).limit(500)).all();statuses={a.job_id:a.status for a in db.scalars(select(Application).where(Application.user_id==user)).all()};results=[job_dict(j,p,statuses.get(j.id)) for j in jobs];return sorted((j for j in results if j['match']['score']>=min_score),key=lambda j:j['match']['score'],reverse=True)[:limit]
