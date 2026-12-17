@@ -8,11 +8,13 @@ import httpx
 from . import db as storage
 from .sources import discover, lever, configured_sources
 from .intelligence import match, create_draft
+from .geography import active, job_meta
 
 DEFAULT_PREFS={"roles":["AI Engineer","Data Analyst","Data Scientist"],"locations":["India","Remote"],"remote_only":False,
                "experience_level":"junior","min_match":65,"schedule":False,"interval_hours":12,
                "mode":"discover","daily_limit":3,"ai_consent":False,"auto_boards":[],
-               "agentic_enabled":False,"agent_paused":False,"preparation_limit":12,"ai_budget":24}
+               "agentic_enabled":False,"agent_paused":False,"preparation_limit":12,"ai_budget":24,
+               "market_scope":"global","home_country":"","target_countries":[],"include_relocation":False,"utc_offset":None}
 DEFAULT_PROFILE={"phone":"","skills":[],"verified":False,"answers":{}}
 
 def user_data(user):
@@ -32,12 +34,13 @@ def supported(job):
 def save_job(con,job):
     from .links import canonical_key
     job={**job,"canonical_key":canonical_key(job["url"])}
+    seen_at=int(job.pop("_seen_at",storage.now()))
     keys=list(job.keys())
     columns=",".join(keys)
     placeholders=",".join("?" for _ in keys)
     update=",".join(f"{k}=excluded.{k}" for k in keys if k!="external_key")
     stamp=storage.now()
-    con.execute(f"INSERT INTO jobs({columns},discovered,updated) VALUES({placeholders},?,?) ON CONFLICT(external_key) DO UPDATE SET {update},updated=excluded.updated",[*job.values(),stamp,stamp])
+    con.execute(f"INSERT INTO jobs({columns},discovered,updated) VALUES({placeholders},?,?) ON CONFLICT(external_key) DO UPDATE SET {update},updated=excluded.updated WHERE excluded.updated>=jobs.updated",[*job.values(),stamp,seen_at])
 
 def existing_application(con,user_id,job_id):
     return con.execute("""SELECT a.* FROM applications a JOIN jobs j ON j.id=a.job_id JOIN jobs target ON target.id=?
@@ -105,6 +108,7 @@ async def submit(user_id,app_id,automatic=False,agent_snapshot=None):
         if not user or not item:raise ValueError("Application not found")
         prof,prefs=user_data(user)
         if not supported(job):raise ValueError("No authorized submission integration for this employer")
+        if not active(job,storage.now()):raise ValueError("Listing expired, closed or stale")
         if item["status"] not in {"saved","ready","drafted"} or item["attempt_at"]:raise ValueError("Application already attempted or progressed")
         duplicate=existing_application(con,user_id,job["id"])
         if duplicate and duplicate["id"]!=app_id:raise ValueError("Another tracker entry already exists for this posting")
@@ -181,7 +185,7 @@ async def run_cycle(user_id, query=None, manual=False):
         if not user:return {"skipped":True}
         prof,prefs=user_data(user)
     try:
-        jobs,errors=await asyncio.wait_for(discover([query] if query else prefs["roles"],prefs["locations"]),timeout=110)
+        jobs,errors=await asyncio.wait_for(discover([query] if query else prefs["roles"],prefs["locations"],prefs),timeout=110)
     except asyncio.CancelledError:raise
     except Exception:
         with storage.db() as con:
@@ -199,13 +203,16 @@ async def run_cycle(user_id, query=None, manual=False):
         storage.event(con,user_id,"discovery",f"Discovered {len(jobs)} jobs; {len(errors)} source issues")
         if errors:storage.event(con,user_id,"source_warning","; ".join(errors))
         # Queue only matching jobs fetched in this run, never forgotten stale jobs.
-        ranked=sorted(((match(j,prof,prefs),j) for j in jobs),key=lambda a:a[0]["score"],reverse=True)
+        ranked=sorted(((match(j,prof,prefs),j) for j in jobs if active(j,storage.now())),key=lambda a:(a[0]["eligible"],a[0]["score"]),reverse=True)
         queued=[]
         if prefs["mode"] in {"review","auto"} and user["resume_text"] and not prefs.get("agent_paused"):
             for result,job in ranked:
                 if len(queued)>=(prefs["preparation_limit"] if prefs["agentic_enabled"] else min(5,prefs["daily_limit"])):break
                 if result["score"]<prefs["min_match"] or not result["eligible"]:continue
-                jid=con.execute("SELECT id FROM jobs WHERE external_key=?",(job["external_key"],)).fetchone()[0]
+                current=con.execute("SELECT * FROM jobs WHERE external_key=?",(job["external_key"],)).fetchone()
+                current_match=match(current,prof,prefs)
+                if not current_match["eligible"] or current_match["score"]<prefs["min_match"]:continue
+                jid=current["id"]
                 if existing_application(con,user_id,jid):continue
                 item=ensure_application(con,user_id,jid,"ready")
                 if prefs["agentic_enabled"]:
@@ -241,6 +248,9 @@ async def worker():
                 con.execute("UPDATE applications SET status='needs_review',last_error='Interrupted submission; check employer before retry',updated=? WHERE status='submitting' AND attempt_at<?",(storage.now(),storage.now()-600))
                 con.execute("UPDATE discovery_runs SET state='interrupted',finished=? WHERE state='running' AND started<?",(storage.now(),storage.now()-600))
                 con.execute("DELETE FROM auth_attempts WHERE expires<?",(storage.now()-86400,))
+                # Expired remote-feed descriptions are no longer displayed; preserve a minimal
+                # tracker reference and the user's own application material.
+                con.execute("UPDATE jobs SET availability='closed',description=CASE WHEN source IN ('Jobicy','Himalayas') THEN '' ELSE description END WHERE expires_at>0 AND expires_at<=? AND availability='active'",(storage.now(),))
                 due=[r["id"] for r in con.execute("SELECT id FROM users WHERE next_run<=? AND json_extract(preferences,'$.schedule')=1 LIMIT 100",(storage.now(),))]
             for uid in due:
                 try:await run_cycle(uid)

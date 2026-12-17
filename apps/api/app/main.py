@@ -23,6 +23,8 @@ from .security import RequestLimit
 from .links import clean_link, canonical_key
 from .intelligence import extract_skills, match, resume_text, ai_skills
 from .sources import configured_sources
+from .geography import FRESHNESS_SQL, country as country_code, job_meta, read_list, active, timestamp
+from .countries import COUNTRIES
 
 ROOT=Path(__file__).resolve().parents[2]
 WEB=ROOT/"web"/"static"
@@ -49,7 +51,7 @@ async def lifespan(app):
         for task in tasks:
             with suppress(asyncio.CancelledError):await task
 
-app=FastAPI(title="OpenApply",version="3.0.0",lifespan=lifespan,docs_url="/api/docs" if not PRODUCTION else None,redoc_url=None)
+app=FastAPI(title="OpenApply",version="4.0.0",lifespan=lifespan,docs_url="/api/docs" if not PRODUCTION else None,redoc_url=None)
 app.mount("/static",StaticFiles(directory=WEB),name="static")
 app.add_middleware(RequestLimit)
 
@@ -82,7 +84,7 @@ def health():
     try:
         with storage.db() as con:con.execute("SELECT COUNT(*) FROM users").fetchone()
     except sqlite3.Error:raise HTTPException(503,"Database unavailable") from None
-    return {"status":"ok","version":"3.0.0"}
+    return {"status":"ok","version":"4.0.0"}
 
 def password_hash(password,salt=None):
     salt=salt or secrets.token_bytes(16)
@@ -177,7 +179,7 @@ def logout(response:Response,user=Depends(session)):
 def me(user=Depends(session)):
     profile,prefs=engine.user_data(user)
     return {"name":user["name"],"email":user["email"],"profile":profile,"preferences":prefs,"resume_filename":user["resume_name"],"csrf":user["csrf"],
-            "last_run":user["last_run"],"next_run":user["next_run"],"sources":configured_sources(),"ai_available":bool(os.getenv("GROQ_API_KEY")),"authorized_boards":list(engine.authorized_boards())}
+            "last_run":user["last_run"],"next_run":user["next_run"],"sources":configured_sources(),"countries":COUNTRIES,"ai_available":bool(os.getenv("GROQ_API_KEY")),"authorized_boards":list(engine.authorized_boards())}
 
 class Profile(BaseModel):
     name:str=Field(min_length=1,max_length=120)
@@ -223,6 +225,24 @@ class Preferences(BaseModel):
     agent_paused:bool=False
     preparation_limit:int=Field(12,ge=1,le=30)
     ai_budget:int=Field(24,ge=0,le=60)
+    market_scope:Literal["local","global","remote"]="global"
+    home_country:str=Field("",max_length=100)
+    target_countries:list[str]=Field(default_factory=list,max_length=12)
+    include_relocation:bool=False
+    utc_offset:float|None=Field(None,ge=-12,le=14)
+    @field_validator("home_country")
+    @classmethod
+    def valid_home(cls,v):
+        if not v.strip():return ""
+        code=country_code(v)
+        if not code:raise ValueError("Use a valid residence country")
+        return code
+    @field_validator("target_countries")
+    @classmethod
+    def valid_targets(cls,v):
+        values=[country_code(x) for x in v if x.strip()]
+        if any(not c for c in values):raise ValueError("Use valid ISO country codes for target markets")
+        return list(dict.fromkeys(values))
     @field_validator("roles","locations")
     @classmethod
     def clean(cls,v):
@@ -293,20 +313,47 @@ def remove_resume(user=Depends(session)):
     return {"ok":True}
 
 @app.get("/api/jobs")
-def jobs(user=Depends(session),q:str=Query("",max_length=100),minimum:int=Query(0,ge=0,le=100),limit_:int=Query(100,alias="limit",ge=1,le=200)):
+def jobs(user=Depends(session),q:str=Query("",max_length=100),minimum:int=Query(0,ge=0,le=100),
+         limit_:int=Query(100,alias="limit",ge=1,le=200),offset:int=Query(0,ge=0,le=10000),
+         work_mode:Literal["all","remote","hybrid","onsite","unknown"]="all",
+         geography:Literal["all","match","worldwide","review","relocation","restricted"]="all",
+         country:str=Query("",max_length=100),source:str=Query("",max_length=100),
+         salary_only:bool=False,visa_only:bool=False,sort:Literal["best","recent"]="best"):
     profile,prefs=engine.user_data(user)
+    code=country_code(country)
+    if country and not code:raise HTTPException(422,"Invalid country filter")
+    stamp=storage.now()
+    # Filter the public/private visible inventory before scoring. A bounded recent
+    # candidate window keeps matching costs predictable on small servers.
     with storage.db() as con:
-        rows=con.execute("SELECT j.*,a.status AS application_status,a.id AS application_id FROM jobs j LEFT JOIN applications a ON a.id=(SELECT aa.id FROM applications aa JOIN jobs jj ON jj.id=aa.job_id WHERE aa.user_id=? AND (jj.id=j.id OR (j.canonical_key<>'' AND jj.canonical_key=j.canonical_key)) ORDER BY (aa.attempt_at>0) DESC,aa.id LIMIT 1) WHERE j.updated>=? AND (j.owner_id IS NULL OR j.owner_id=?) ORDER BY j.updated DESC LIMIT 3000",(user["id"],storage.now()-14*86400,user["id"])).fetchall()
+        rows=con.execute("""SELECT j.*,a.status AS application_status,a.id AS application_id FROM jobs j
+            LEFT JOIN applications a ON a.id=(SELECT aa.id FROM applications aa JOIN jobs jj ON jj.id=aa.job_id
+            WHERE aa.user_id=? AND (jj.id=j.id OR (j.canonical_key<>'' AND jj.canonical_key=j.canonical_key))
+            ORDER BY (aa.attempt_at>0) DESC,aa.id LIMIT 1)
+            WHERE """+FRESHNESS_SQL+""" AND (j.owner_id IS NULL OR j.owner_id=?)
+            AND (?='' OR j.source=?) AND (?='' OR instr(lower(j.title||' '||j.company||' '||j.location),lower(?))>0)
+            ORDER BY j.updated DESC,j.id DESC LIMIT 5000""",
+            (user["id"],stamp-14*86400,stamp,stamp-86400,user["id"],source,source,q,q)).fetchall()
     ranked=[]
     for row in rows:
-        if q.casefold() not in (row["title"]+" "+row["company"]+" "+row["location"]).casefold():continue
-        if prefs["remote_only"] and not row["remote"]:continue
-        job=dict(row);job["match"]=match(job,profile,prefs);job["authorized"]=engine.supported(job)
+        job=dict(row);job.update(job_meta(job));job["source_date"]=timestamp(job.get("published"))
+        wm=job["work_mode"]
+        if (prefs["remote_only"] or prefs.get("market_scope")=="remote") and wm!="remote":continue
+        if work_mode!="all" and wm!=work_mode:continue
+        if code and not (job["country_code"]==code or code in read_list(job["eligible_countries"]) or job["remote_scope"]=="worldwide"):continue
+        if salary_only and (not (job["salary_min"] or job["salary_max"]) or not job["salary_currency"] or job["salary_estimated"]):continue
+        if visa_only and job["visa"]!="sponsored":continue
+        job["match"]=match(job,profile,prefs);job["authorized"]=engine.supported(job)
+        if geography=="worldwide" and job["remote_scope"]!="worldwide":continue
+        if geography not in {"all","worldwide"} and job["match"]["geo_status"]!=geography:continue
         if job["match"]["score"]>=minimum:ranked.append(job)
     unique={}
-    for j in sorted(ranked,key=lambda j:(bool(j["authorized"]),j["match"]["score"],j["updated"]),reverse=True):
+    priority={"match":3,"review":2,"relocation":1,"restricted":0}
+    def rank(j):return priority.get(j["match"]["geo_status"],0),j["match"]["score"],j["updated"],j["id"]
+    for j in sorted(ranked,key=lambda j:(priority.get(j["match"]["geo_status"],0),bool(j["authorized"]),j["match"]["score"],j["updated"],j["id"]),reverse=True):
         unique.setdefault(j["canonical_key"] or str(j["id"]),j)
-    return sorted(unique.values(),key=lambda j:(j["match"]["score"],j["updated"]),reverse=True)[:limit_]
+    order=(lambda j:(j["source_date"] or j["updated"],j["updated"],j["id"])) if sort=="recent" else rank
+    return sorted(unique.values(),key=order,reverse=True)[offset:offset+limit_]
 
 @app.post("/api/discover")
 async def scan(q:str=Query("",max_length=100),user=Depends(session)):
@@ -328,7 +375,7 @@ def applications(user=Depends(session)):
         result=[]
         for row in rows:
             j=dict(con.execute("SELECT * FROM jobs WHERE id=?",(row["job_id"],)).fetchone())
-            j["match"]=match(j,profile,prefs);j["authorized"]=engine.supported(j)
+            j.update(job_meta(j));j["match"]=match(j,profile,prefs);j["authorized"]=engine.supported(j)
             item=dict(row);item["draft"]=json.loads(item["draft"]);item["job"]=j;result.append(item)
     return result
 
@@ -385,7 +432,8 @@ def activity(user=Depends(session)):
 def stats(user=Depends(session)):
     with storage.db() as con:
         counts={r["status"]:r["n"] for r in con.execute("SELECT status,COUNT(*) AS n FROM applications WHERE user_id=? GROUP BY status",(user["id"],))}
-        return {"jobs":con.execute("SELECT COUNT(DISTINCT CASE WHEN canonical_key<>'' THEN canonical_key ELSE CAST(id AS TEXT) END) FROM jobs WHERE updated>=? AND (owner_id IS NULL OR owner_id=?)",(storage.now()-14*86400,user["id"])).fetchone()[0],"tracked":sum(counts.values()),"statuses":counts}
+        stamp=storage.now()
+        return {"jobs":con.execute("SELECT COUNT(DISTINCT CASE WHEN canonical_key<>'' THEN canonical_key ELSE CAST(id AS TEXT) END) FROM jobs j WHERE "+FRESHNESS_SQL+" AND (owner_id IS NULL OR owner_id=?)",(stamp-14*86400,stamp,stamp-86400,user["id"])).fetchone()[0],"tracked":sum(counts.values()),"statuses":counts}
 
 class DeleteAccount(BaseModel):
     password:str=Field(min_length=10,max_length=128)
@@ -708,13 +756,15 @@ def export_account(user=Depends(session)):
         apps=[]
         for row in con.execute("SELECT * FROM applications WHERE user_id=? ORDER BY id",(uid,)):
             item=dict(row);item["draft"]=json.loads(item["draft"])
-            item["job"]=dict(con.execute("SELECT * FROM jobs WHERE id=?",(row["job_id"],)).fetchone());apps.append(item)
+            item["job"]=dict(con.execute("SELECT * FROM jobs WHERE id=?",(row["job_id"],)).fetchone())
+            if item["job"]["source"] in {"Himalayas","Jobicy","Adzuna","Arbeitnow","Remote OK","We Work Remotely"}:item["job"].pop("description",None)
+            apps.append(item)
         tasks=[]
         for row in con.execute("SELECT * FROM agent_tasks WHERE user_id=? ORDER BY id",(uid,)):
             item={k:row[k] for k in row.keys() if k not in {"lease_token","lease_until","snapshot"}}
             for k in ("assessment","packet"):item[k]=json.loads(item[k])
             tasks.append(item)
-        data={"version":3,"exported":storage.now(),"name":user["name"],"email":user["email"],
+        data={"version":4,"exported":storage.now(),"name":user["name"],"email":user["email"],
               "profile":profile,"preferences":prefs,"applications":apps,"agent_tasks":tasks,
               "private_jobs":[dict(r) for r in con.execute("SELECT * FROM jobs WHERE owner_id=?",(uid,))],
               "activity":[dict(r) for r in con.execute("SELECT kind,detail,created FROM events WHERE user_id=? ORDER BY id",(uid,))],

@@ -19,7 +19,8 @@ test("all workspace views render without real network or browser services",async
     for(const [page,label] of views){state.page=page;render();results.push([label,root.innerHTML.includes(label),root.innerHTML.length])}
     details(state.jobs[0]);results.push(["follow-up dialog",dialog.innerHTML.includes("followup-form"),dialog.innerHTML.length]);
     importDialog();results.push(["import dialog",dialog.innerHTML.includes("import-form"),dialog.innerHTML.length]);
+    state.page="discover";render();results.push(["global filters",root.innerHTML.includes("Worldwide remote")&&root.innerHTML.includes("Compensation disclosed"),root.innerHTML.length]);
     results;`,context);
   for(const row of rendered){assert.equal(row[1],true,row[0]);assert.ok(row[2]>300,row[0]);}
-  assert.equal(rendered.length,9);
+  assert.equal(rendered.length,10);
 });

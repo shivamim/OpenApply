@@ -5,6 +5,9 @@ import os
 import re
 import zipfile
 import httpx
+from .geography import assess, job_meta
+from .db import now
+from .roles import role_aliases
 from pydantic import BaseModel, Field
 
 SKILLS=("python","sql","excel","power bi","tableau","pandas","numpy","scikit-learn","pytorch","tensorflow","machine learning","deep learning","data analysis","statistics","etl","fastapi","flask","django","react","next.js","javascript","typescript","java","c++","c#","docker","kubernetes","aws","azure","gcp","git","postgresql","mysql","mongodb","redis","spark","airflow","langchain","langgraph","rag","llm","nlp","computer vision","generative ai","agentic ai","project management","product management","figma","salesforce","crm","financial modeling","accounting","customer success","communication")
@@ -44,25 +47,26 @@ def match(job, profile, prefs):
     roles=prefs.get("roles",[])
     keywords=lambda s:set(re.findall(r"[a-z0-9+#]+",s.lower()))-{"junior","senior","associate","lead","intern","the","a","and"}
     role=max((len(keywords(r)&keywords(title))/max(1,len(keywords(r))) for r in roles),default=0)
-    locations=prefs.get("locations",[])
-    loc=job["location"].lower()
-    remote=bool(job["remote"])
-    global_remote=any(x in loc for x in ("worldwide","anywhere","global","work from anywhere"))
-    explicit_location=any(has_term(loc,x) for x in locations if x.lower()!="remote")
-    location_match=explicit_location or (remote and global_remote and any(x.lower()=="remote" for x in locations))
-    # Remote does not imply worldwide eligibility. Unknown geography is never auto-eligible.
-    if prefs.get("remote_only") and not remote:location_match=False
-    senior=bool(re.search(r"\b(senior|staff|principal|director|head|lead|manager)\b",title))
+    exact_role=role
+    related=max((len(keywords(a)&keywords(title))/max(1,len(keywords(a))) for r in roles for a in role_aliases(r)),default=0)
+    if related>=.9 and role<.66:role=max(role,.8)
+    from .geography import active
+    geo_status,geo_reason=assess(job,prefs)
+    location_match=geo_status=="match"
+    is_active=active(job,now())
+    if not is_active:geo_reason="Listing expired, closed or no longer recently observed"
+    meta=job_meta(job)
+    senior=bool(re.search(r"\b(senior|staff|principal|director|head|lead|manager|executive)\b",title+" "+meta["seniority"].lower()))
     junior=prefs.get("experience_level","junior") in {"junior","intern"}
     senior_conflict=senior and junior
     score=round(60*coverage+25*role+15*int(location_match))
     if senior_conflict:score=min(score,49)
-    eligible=bool(role>=.66 and location_match and not senior_conflict and (not prefs.get("remote_only") or remote))
+    eligible=bool(exact_role>=.66 and location_match and not senior_conflict and is_active)
     reasons=[f"{len(matching)} of {len(required)} recognized job skills match",
-             "Target role aligns" if role>=.66 else "Target role differs",
-             "Location preference aligns" if location_match else "Location restrictions need review"]
+             "Target role aligns" if exact_role>=.66 else "Related role; add it to your targets to auto-queue" if related>=.9 else "Target role differs",
+             geo_reason]
     if senior_conflict:reasons.append("Seniority appears above your preference")
-    return {"score":max(0,min(100,score)),"matched_skills":matching,"missing_skills":missing,"eligible":eligible,"reasons":reasons}
+    return {"score":max(0,min(100,score)),"matched_skills":matching,"missing_skills":missing,"eligible":eligible,"geo_status":geo_status if is_active else "inactive","geo_reason":geo_reason,"reasons":reasons}
 
 class Draft(BaseModel):
     summary:str=Field(max_length=2500)
