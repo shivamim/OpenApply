@@ -11,7 +11,7 @@ from playwright.sync_api import sync_playwright, expect
 
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory() as tmp:
-    env={**os.environ,"OPENAPPLY_DATABASE":str(pathlib.Path(tmp)/"test.db"),"ENABLE_WORKER":"true","REGISTRATION_MODE":"open","ENVIRONMENT":"development","PUBLIC_ORIGIN":"http://127.0.0.1:8769","GROQ_API_KEY":"","GREENHOUSE_BOARDS":"","LEVER_BOARDS":"","ASHBY_BOARDS":"","ENABLE_REMOTIVE":"false","ADZUNA_APP_ID":"","ADZUNA_APP_KEY":"","AUTHORIZED_LEVER_BOARDS":"{}"}
+    env={**os.environ,"OPENAPPLY_DATABASE":str(pathlib.Path(tmp)/"test.db"),"ENABLE_WORKER":"true","REGISTRATION_MODE":"open","ENVIRONMENT":"development","PUBLIC_ORIGIN":"http://127.0.0.1:8769","GROQ_API_KEY":"","GREENHOUSE_BOARDS":"","LEVER_BOARDS":"","ASHBY_BOARDS":"","ENABLE_REMOTIVE":"false","ENABLE_JOBICY":"false","ENABLE_HIMALAYAS":"false","ENABLE_REMOTEOK":"false","ENABLE_WWR":"false","ENABLE_ARBEITNOW":"false","ADZUNA_APP_ID":"","ADZUNA_APP_KEY":"","AUTHORIZED_LEVER_BOARDS":"{}"}
     server=subprocess.Popen([sys.executable,"-m","uvicorn","app.main:app","--app-dir","apps/api","--host","127.0.0.1","--port","8769"],cwd=ROOT,env=env)
     try:
         for _ in range(80):
@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory() as tmp:
             except Exception:time.sleep(.25)
         else:raise RuntimeError("Test server failed to start")
         with sync_playwright() as p:
-            browser=p.chromium.launch()
+            browser=p.chromium.launch(**({"executable_path":os.environ["OPENAPPLY_TEST_CHROMIUM"]} if os.getenv("OPENAPPLY_TEST_CHROMIUM") else {}))
             page=browser.new_page(viewport={"width":1440,"height":900})
             errors=[]
             page.on("pageerror",lambda error:(errors.append(str(error)),print("Browser page error:",str(error))))
@@ -72,13 +72,44 @@ with tempfile.TemporaryDirectory() as tmp:
                 page.locator('[data-page="overview"]').first.click()
                 expect(page.get_by_role("heading",name="Follow-up planner")).to_be_visible()
                 expect(page.get_by_text("Example Co",exact=True).first).to_be_visible()
+                # Verify the new market controls save and filter actual database-backed listings.
+                page.locator('[data-page="settings"]').first.click()
+                page.locator("#settings-form [name=market_scope]").select_option("global")
+                page.locator("#settings-form [name=home_country]").select_option("IN")
+                page.locator("#settings-form [name=target_countries]").fill("DE, GB")
+                page.locator("#settings-form [name=utc_offset]").fill("5.5")
+                page.locator("#settings-form [name=include_relocation]").check()
+                with page.expect_response(lambda r:r.request.method=="PUT" and "/api/preferences" in r.url) as pref_response:
+                    page.locator("#settings-form button[type=submit]").click()
+                assert pref_response.value.ok,pref_response.value.text()
+                expect(page.locator("#toast")).to_contain_text("Preferences saved")
+                page.locator('[data-page="discover"]').first.click()
+                expect(page.get_by_role("heading",name="Global job discovery")).to_be_visible()
+                page.get_by_role("button",name="Import job",exact=True).click()
+                for k,v in {"title":"Remote Data Analyst","company":"Global Example","location":"Worldwide","description":"Python SQL Excel","url":"https://example.org/jobs/worldwide"}.items():
+                    page.locator("#import-form [name="+k+"]").fill(v)
+                page.locator("#import-form [name=remote]").check()
+                page.locator("#import-form [name=prepare]").uncheck()
+                page.locator("#import-form button[type=submit]").click()
+                expect(page.get_by_role("heading",name="Application pipeline")).to_be_visible()
+                with page.expect_response(lambda r:r.request.method=="GET" and "/api/jobs?" in r.url):
+                    page.locator('[data-page="discover"]').first.click()
+                with page.expect_response(lambda r:"geography=worldwide" in r.url) as remote_response:
+                    page.locator('[data-preset="worldwide"]').click()
+                assert remote_response.value.ok,remote_response.value.text()
+                expect(page.locator(".job-card")).to_have_count(1)
+                expect(page.locator(".job-card")).to_contain_text("Global Example")
+                expect(page.locator(".job-card")).to_contain_text("Worldwide listed")
+                page.locator(".job-card [data-action=job]").click()
+                expect(page.locator("#job-dialog")).to_contain_text("Worldwide")
+                page.locator("#job-dialog [data-action=close]").click()
                 page.set_viewport_size({"width":390,"height":844})
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 2"),"Mobile layout has horizontal overflow"
                 page.locator('[data-action="menu"]').click()
                 page.locator('[data-page="profile"]').first.click()
                 expect(page.locator("#password-form")).to_be_visible()
                 assert not errors,errors
-                print("Browser smoke passed: signup, resume, verification, agents, private job, packet, application status, follow-up, mobile navigation.")
+                print("Browser smoke passed: signup, resume, verification, agents, private job, packet, application status, follow-up, global preferences, worldwide filtering, mobile navigation.")
             except BaseException:
                 page.screenshot(path=str(ROOT/"browser-failure.png"),full_page=True)
                 raise

@@ -2,7 +2,17 @@
 
 A private, self-hosted agentic career workspace that discovers opportunities, evaluates evidence, prepares application packets, manages exceptions and executes authorized submissions. OpenApply uses Groq-hosted open-weight models for optional AI assistance, with deterministic action policy and a durable SQLite queue.
 
-## OpenApply 3.0 — release candidate
+## OpenApply 4.0 — global opportunity engine
+
+An international discovery workspace, layered on the durable agentic workflow:
+
+- Ten source adapters: company boards, multi-market search, public remote APIs and RSS. Five new providers: Jobicy, Himalayas, Remote OK, We Work Remotely, and optional Arbeitnow.
+- Global, local, and remote-only search markets. Set your actual residence country, target countries, willingness to explore relocation, and optional current UTC offset. Country selection covers ISO 3166-1 countries and territories; this is **not** a guarantee that all countries have live listings or that an employer can hire there.
+- Worldwide listings, country-restricted remote roles, hybrid/onsite/unknown arrangements, and international relocation are distinguishable. Unknown, restricted, or relocation geography never authorizes automatic submission.
+- Filter the server-side recent inventory by country, provider, location fit, worldwide remote, work mode, compensation disclosure and sponsorship indication; browse pages of 50. Sort by fit or the publication/update date supplied by the source. Compensation is displayed in its native currency and period when supplied, without fabricated exchange rates or salary estimates. A sponsorship label is a provider signal, not visa advice or a guarantee.
+- Related role searches (e.g. Data Analyst → Business Intelligence Analyst, AI Engineer → Machine Learning Engineer) provide broader discovery without silently changing automatic application target roles.
+- Shared database-backed feed caching, request spacing, concurrent refresh leases, provider-wide rate-limit cooldowns, explicit expiry, Jobicy batch status checks, and 24-hour freshness windows for bounded remote feeds. No fake listings, and provider failures remain visible.
+- Original provider application links and source attribution are preserved; no automated job-board account logins or restricted scraping.
 
 The Today workspace is designed for daily use, not constant monitoring:
 - Guided readiness checklist, prioritized agent exceptions, follow-up planner, and recent scan health.
@@ -13,7 +23,7 @@ The Today workspace is designed for daily use, not constant monitoring:
 - Change password and revoke previous sessions; export your private profile, original resume, application CSV and JSON data without password hashes, session tokens, intake tokens or employer credentials.
 - Optional invite-only or closed registration, bounded request bodies, database-aware health checks, non-root Docker service, and an operator backup utility.
 
-**Upgrade from v1/v2:** back up the database first. Schema changes are additive. Existing agent tasks and application receipts remain. Legacy automatic submission without the agent workflow is deliberately converted to review mode; to enable automatic submission again, enable agents, configure authorized compatible employer boards, verify your profile and explicitly choose Auto. Resume changes invalidate prior generated evidence and requeue eligible tasks rather than losing tracker history.
+**Upgrade from v1/v2/v3:** back up the database first. Schema changes are additive. Existing agent tasks and application receipts remain. Existing accounts receive Global search as the default market scope without assuming residence; choose your residence and target markets in settings. Policy snapshots include the new market metadata, so unfinished evidence is reevaluated as needed. Legacy automatic submission without the agent workflow is deliberately converted to review mode; to enable automatic submission again, enable agents, configure authorized compatible employer boards, verify your profile and explicitly choose Auto. Resume changes invalidate prior generated evidence and requeue eligible tasks rather than losing tracker history.
 
 **Preflight versus external attempts:** a definitive preflight failure before any application POST returns the application to Ready, reports that nothing was sent, and allows another review. An ambiguous timeout or interrupted external attempt still requires verification with the employer and is never retried automatically.
 
@@ -127,9 +137,23 @@ Alternatively, copy the sample env and run `docker compose up --build`. The Dock
 | Lever | Configured public Postings API | Authorized employer-side Postings API, or hosted form |
 | Ashby | Configured public job-board API | Hosted form only |
 | Remotive | Optional public feed (enable after reviewing terms) | Hosted link |
-| Adzuna | Optional official country search API credentials | Hosted link |
+| Adzuna | Optional multi-country search API; up to 8 operator-selected markets | Adzuna listing link |
+| Jobicy | Public worldwide remote API, cursor pages and batch status | Jobicy listing link |
+| Himalayas | Remote search API, role/country queries, location/timezone restrictions | Provided Himalayas application link |
+| Remote OK | Public JSON remote feed | Remote OK listing link |
+| We Work Remotely | Public remote RSS feed | We Work Remotely listing link |
+| Arbeitnow | Optional Europe-oriented public API; sponsorship filter | Arbeitnow listing link |
 
-Company board adapters need board slugs; they do not automatically enumerate every employer. Example board names in the env file are starting points and may become unavailable. For India, optional Adzuna credentials and country `in` provide broader coverage. LinkedIn, Indeed, Naukri, and Workday scraping or unattended submission are **not implemented**. Job feed availability, provider terms and posting freshness can change. Source errors are surfaced in activity; no dummy jobs are returned.
+Company-board adapters require operator-configured employer slugs; they do not enumerate every employer. The sample environment includes four public remote feeds enabled after you review their published terms. Existing installations need to add the new settings explicitly. Arbeitnow is disabled unless your use is permitted; commercial use may require a separate agreement. Adzuna requires credentials and appropriate usage rights, and its available markets and quotas depend on your plan. Set `ADZUNA_COUNTRIES=in,gb,us,ca,au,de` (examples; configure only supported/authorized markets). With no target country selection in Global mode, all configured markets are searched. With selected markets, discovery searches the intersection plus your residence market when configured. Remote-only mode uses remote feeds and company boards rather than general Adzuna searches. Greenhouse, Lever and Ashby are queried within their configured board limits.
+
+**Start here (India / worldwide):**
+1. Copy the new feed settings from `.env.example` into your private `.env` and restart. Disable any provider you cannot use under its terms. Never paste keys in browser settings or commit them.
+2. Under Autopilot & preferences select Global or Remote search; set residence **India** and current UTC offset **5.5** if appropriate. Select roles, add local cities such as Gurugram/Noida and Remote, enable relocation only if interested, and leave target countries blank for all configured markets or list selected ISO codes.
+3. Select Review Queue, opt into scheduled discovery, and enable agents and Groq only if desired. Run Find jobs now; use Best for me / Worldwide remote / International filters to prioritize the results.
+
+**Coverage and provider health:** bounded ingestion is intentionally not an exhaustive world mirror. Jobicy fetches up to 3 pages by default (max 5) at six-hour intervals and checks up to 500 numeric IDs for current status. Its free feed has a limited publication window; the paid commercial direct-link API is not used. Himalayas runs up to two pages per role/country query by default (max 3) with a one-hour local cache and provider request pacing. The public shared limit may be exhausted; an optional key increases documented limits, subject to provider changes. Remote OK and WWR are shared bounded feeds, not full historical inventories. Arbeitnow optionally searches listings with a sponsorship indication. Country-specific Adzuna searches use up to three target roles per configured market. Provider request failures are isolated where possible; the overall scan has a deadline and returns partial successes. Results remain limited to the most recent 5,000 candidate records before in-memory fit ranking; filters on query/provider narrow the window. Source-specific expiry and freshness hide stale/closed listings, but a listing may close between scans. The hosted link is the final availability and eligibility check. Personal exports retain tracker metadata, but exclude copies of new third-party source descriptions. Do not syndicate these feeds or job text to other boards or search engines.
+
+LinkedIn, Indeed, Naukri, and Workday scraping or unattended submission are **not implemented**. Use permitted alert intake or private manual import. Universal automated applications and complete coverage of every employer are not possible through public feeds.
 
 ### Authorized application integration
 
@@ -155,7 +179,9 @@ Set `GROQ_API_KEY` in your private server environment. The default model is `ope
 Single FastAPI ASGI service:
 - `apps/api/app/main.py`: auth, REST endpoints, uploads, same-origin web server
 - `db.py`: SQLite schema, account/session/application persistence
-- `sources.py`: five independent source adapters, bounded requests, normalization and deduplication
+- `sources.py`: ten independent provider adapters, bounded requests, normalization and deduplication
+- `feed_cache.py`: cross-account leases, bounded public query cache, refresh cooldowns and provider-specific pacing
+- `geography.py`, `countries.py`, `roles.py`: conservative market classification, structured location metadata and discovery-only related roles
 - `intelligence.py`: deterministic fit assessment, resume parsing, Groq structured draft validation
 - `engine.py`: schedule claims, review queue, consent gates, authorized submission, receipts, activity
 - `agent.py`: durable staged workflow, leases, policy, retries and budgets
@@ -167,7 +193,7 @@ Single FastAPI ASGI service:
 
 Two background loops (discovery and agent processing) run while the process is alive. Discovery intervals range from 6 to 48 hours. Manual scans have a two-minute per-account cooldown. Only opted-in users are scheduled; failures are recorded and sources retain bounded timeouts. Legacy review mode saves at most five newly qualified applications; the agent queue uses the configured rolling preparation limit. CI uses isolated fixtures and never sends a live application or calls Groq. A separate Chromium browser smoke test exercises signup, resume upload, profile verification, local agent processing, private import, packet review, follow-up tracking and mobile navigation.
 
-**Score:** an explainable heuristic, not an ATS compatibility guarantee or calibrated chance of hire. It combines recognized skill coverage (60%), role alignment (25%), and location alignment (15%), with conservative seniority/location requirements for automation.
+**Score:** an explainable heuristic, not an ATS compatibility guarantee or calibrated chance of hire. It combines recognized skill coverage (60%), role alignment (25%), and location alignment (15%), with conservative seniority/location requirements for automation. The best-fit list prioritizes location-compatible results before uncertain or restricted matches; related-role matches can appear in discovery but are not automatically queued unless explicitly targeted. Country residency and UTC offset are self-declared preferences, not work authorization. The source data and heuristic can be incomplete; verify legal hiring, location and sponsorship with the employer.
 
 ## Deployment and privacy
 
@@ -195,6 +221,12 @@ GitHub Actions runs the same checks and a Docker image build. API documentation 
 - Ashby public job posting API: https://developers.ashbyhq.com/docs/public-job-posting-api
 - Adzuna API: https://developer.adzuna.com/
 - Remotive public API: https://remotive.com/remote-jobs/api
+- Jobicy API and terms: https://jobicy.com/jobs-rss-feed
+- Himalayas API: https://himalayas.app/docs/remote-jobs-api and https://himalayas.app/terms
+- Remote OK public API: https://remoteok.com/api and https://remoteok.com/faq
+- We Work Remotely public RSS: https://weworkremotely.com/remote-job-rss-feed
+- Arbeitnow: https://www.arbeitnow.com/api/job-board-api and https://www.arbeitnow.com/
+- Adzuna API terms: https://developer.adzuna.com/docs/terms_of_service
 
 MIT License.
 

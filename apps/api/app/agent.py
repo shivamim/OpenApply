@@ -5,15 +5,16 @@ import json
 import os
 import secrets
 from . import db as storage, engine, agent_ai
+from .geography import job_meta
 
 ACTIVE=("queued","retry","running")
 TERMINAL=("ready","needs_input","blocked","submitted","skipped","cancelled")
-POLICY_KEYS=("roles","locations","remote_only","experience_level","min_match","mode","auto_boards","ai_consent","agentic_enabled")
+POLICY_KEYS=("roles","locations","remote_only","experience_level","min_match","mode","auto_boards","ai_consent","agentic_enabled","market_scope","home_country","target_countries","include_relocation","utc_offset")
 def snapshot(user,job):
     prof,prefs=engine.user_data(user)
     data={"resume":user["resume_text"],"name":user["name"],"email":user["email"],"profile":prof,
           "policy":{k:prefs.get(k) for k in POLICY_KEYS},
-          "job":{k:job[k] for k in ("external_key","title","company","location","remote","description","url")}}
+          "job":{**{k:job[k] for k in ("external_key","title","company","location","remote","description","url")},**job_meta(job)}}
     return hashlib.sha256(json.dumps(data,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
 
 def event(con,task,stage,state,detail):

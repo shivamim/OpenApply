@@ -78,6 +78,14 @@ CREATE TABLE IF NOT EXISTS discovery_runs(
  found INTEGER NOT NULL DEFAULT 0, queued INTEGER NOT NULL DEFAULT 0, submitted INTEGER NOT NULL DEFAULT 0,
  errors TEXT NOT NULL DEFAULT '[]'
 );
+CREATE TABLE IF NOT EXISTS source_cache(
+ key TEXT PRIMARY KEY, provider TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '[]',
+ fetched INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0,
+ lease_until INTEGER NOT NULL DEFAULT 0, lease_token TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS provider_limits(
+ provider TEXT PRIMARY KEY, next_at INTEGER NOT NULL DEFAULT 0, cooldown_until INTEGER NOT NULL DEFAULT 0
+);
 CREATE INDEX IF NOT EXISTS idx_discovery_user ON discovery_runs(user_id,started);
 CREATE INDEX IF NOT EXISTS idx_response_user ON response_signals(user_id,state,created);
 CREATE INDEX IF NOT EXISTS idx_agent_due ON agent_tasks(state,next_at);
@@ -124,6 +132,12 @@ def init():
                 con.execute("UPDATE jobs SET canonical_key=? WHERE id=?",(key,row["id"]))
         con.execute("CREATE INDEX IF NOT EXISTS idx_jobs_owner ON jobs(owner_id,updated)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_jobs_canonical ON jobs(canonical_key)")
+        from .geography import FIELDS
+        for name,(kind,default) in FIELDS.items():
+            if name not in columns:
+                literal="NULL" if default is None else str(default) if isinstance(default,int) else "'"+default.replace("'","''")+"'"
+                con.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind} DEFAULT {literal}")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_jobs_market ON jobs(source,availability,updated)")
         appcols={r["name"] for r in con.execute("PRAGMA table_info(applications)")}
         if "follow_up_at" not in appcols:
             con.execute("ALTER TABLE applications ADD COLUMN follow_up_at INTEGER NOT NULL DEFAULT 0")
