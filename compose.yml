@@ -2,6 +2,13 @@ services:
   openapply:
     build: .
     env_file: .env
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 45s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
       - "127.0.0.1:8000:8000"
     volumes:

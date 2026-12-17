@@ -72,6 +72,13 @@ CREATE TABLE IF NOT EXISTS response_signals(
  state TEXT NOT NULL DEFAULT 'pending', created INTEGER NOT NULL,
  UNIQUE(user_id,event_key)
 );
+CREATE TABLE IF NOT EXISTS discovery_runs(
+ id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ state TEXT NOT NULL DEFAULT 'running', started INTEGER NOT NULL, finished INTEGER NOT NULL DEFAULT 0,
+ found INTEGER NOT NULL DEFAULT 0, queued INTEGER NOT NULL DEFAULT 0, submitted INTEGER NOT NULL DEFAULT 0,
+ errors TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS idx_discovery_user ON discovery_runs(user_id,started);
 CREATE INDEX IF NOT EXISTS idx_response_user ON response_signals(user_id,state,created);
 CREATE INDEX IF NOT EXISTS idx_agent_due ON agent_tasks(state,next_at);
 CREATE INDEX IF NOT EXISTS idx_agent_user ON agent_tasks(user_id,updated);
@@ -108,7 +115,28 @@ def init():
         columns={r["name"] for r in con.execute("PRAGMA table_info(jobs)")}
         if "owner_id" not in columns:
             con.execute("ALTER TABLE jobs ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE")
+        if "canonical_key" not in columns:
+            from .links import canonical_key
+            con.execute("ALTER TABLE jobs ADD COLUMN canonical_key TEXT NOT NULL DEFAULT ''")
+            for row in con.execute("SELECT id,url FROM jobs").fetchall():
+                try:key=canonical_key(row["url"])
+                except ValueError:continue
+                con.execute("UPDATE jobs SET canonical_key=? WHERE id=?",(key,row["id"]))
         con.execute("CREATE INDEX IF NOT EXISTS idx_jobs_owner ON jobs(owner_id,updated)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_jobs_canonical ON jobs(canonical_key)")
+        appcols={r["name"] for r in con.execute("PRAGMA table_info(applications)")}
+        if "follow_up_at" not in appcols:
+            con.execute("ALTER TABLE applications ADD COLUMN follow_up_at INTEGER NOT NULL DEFAULT 0")
+        if "last_contact_at" not in appcols:
+            con.execute("ALTER TABLE applications ADD COLUMN last_contact_at INTEGER NOT NULL DEFAULT 0")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_apps_follow_up ON applications(user_id,follow_up_at)")
+        # v3 removes legacy automatic submission without the agent policy.
+        for row in con.execute("SELECT id,preferences FROM users WHERE json_extract(preferences,'$.mode')='auto' AND COALESCE(json_extract(preferences,'$.agentic_enabled'),0)=0").fetchall():
+            con.execute("UPDATE users SET preferences=json_set(preferences,'$.mode','review') WHERE id=?",(row["id"],))
+            event(con,row["id"],"settings","Legacy auto mode changed to review; enable specialist agents to opt in again")
+        con.execute("""UPDATE agent_tasks SET state='skipped',stage='done',reason='Application already progressed',lease_token='',lease_until=0
+            WHERE state NOT IN ('submitted','skipped','cancelled') AND application_id IN
+            (SELECT id FROM applications WHERE status IN ('applied','interview','offer','rejected','withdrawn') AND receipt='')""")
         if os.name != "nt":
             os.chmod(DB_PATH, 0o600)
 

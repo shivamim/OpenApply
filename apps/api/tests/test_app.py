@@ -117,7 +117,7 @@ class OpenApplyTests(unittest.TestCase):
     def test_autopilot_requires_authorization(self):
         prefs={**engine.DEFAULT_PREFS,"mode":"auto","auto_boards":["unapproved"]}
         self.assertEqual(self.client.put("/api/preferences",headers=self.headers,json=prefs).status_code,422)
-        prefs["auto_boards"]=["partner"]
+        prefs["auto_boards"]=["partner"];prefs["agentic_enabled"]=True
         self.assertEqual(self.client.put("/api/preferences",headers=self.headers,json=prefs).status_code,422)
         self.confirmed_profile()
         self.assertEqual(self.client.put("/api/preferences",headers=self.headers,json=prefs).status_code,200)
@@ -127,7 +127,7 @@ class OpenApplyTests(unittest.TestCase):
         prefs={**engine.DEFAULT_PREFS,"ai_consent":True}
         self.client.put("/api/preferences",headers=self.headers,json=prefs)
         draft={"summary":"Python and SQL","cover_letter":"Dear hiring team","strengths":["SQL"],"gaps":[]}
-        with patch("app.engine.create_draft",new=AsyncMock(return_value=draft)):
+        with patch.dict(os.environ,{"GROQ_API_KEY":"test-only"}),patch("app.engine.create_draft",new=AsyncMock(return_value=draft)):
             self.assertEqual(self.client.post(f"/api/applications/{aid}/draft",headers=self.headers).json(),draft)
         self.assertEqual(self.client.get("/api/applications").json()[0]["draft"],draft)
     def test_authorized_submission_receipt_no_duplicate(self):
@@ -140,6 +140,15 @@ class OpenApplyTests(unittest.TestCase):
             self.assertEqual(fake.post.await_count,1)
             self.assertEqual(self.client.post(f"/api/applications/{aid}/submit",headers=self.headers,json={"confirmed":True}).status_code,422)
             self.assertEqual(fake.post.await_count,1)
+    def test_preflight_failure_does_not_consume_attempt(self):
+        self.confirmed_profile();aid=self.saved_app()
+        fake=AsyncMock();fake.__aenter__.return_value=fake
+        with patch("app.engine.lever",new=AsyncMock(return_value=[])),patch("app.engine.httpx.AsyncClient",return_value=fake):
+            result=self.client.post(f"/api/applications/{aid}/submit",headers=self.headers,json={"confirmed":True})
+            self.assertEqual(result.status_code,200,result.text)
+            self.assertEqual(result.json()["status"],"ready");self.assertFalse(result.json()["sent"])
+            fake.post.assert_not_awaited()
+        self.assertEqual(self.client.get("/api/applications").json()[0]["attempt_at"],0)
     def test_ambiguous_submission_never_retried(self):
         self.confirmed_profile();aid=self.saved_app()
         fake=AsyncMock();fake.__aenter__.return_value=fake;fake.post.side_effect=httpx.ReadTimeout("timeout")
@@ -148,9 +157,9 @@ class OpenApplyTests(unittest.TestCase):
             self.assertEqual(r.json()["status"],"needs_review")
             self.assertEqual(self.client.post(f"/api/applications/{aid}/submit",headers=self.headers,json={"confirmed":True}).status_code,422)
             self.assertEqual(fake.post.await_count,1)
-    def test_background_autopilot_and_daily_cap(self):
+    def test_background_agent_queue_and_daily_cap(self):
         self.confirmed_profile()
-        prefs={**engine.DEFAULT_PREFS,"roles":["Data Analyst"],"mode":"auto","schedule":True,"daily_limit":1,"auto_boards":["partner"]}
+        prefs={**engine.DEFAULT_PREFS,"roles":["Data Analyst"],"mode":"auto","schedule":True,"daily_limit":1,"auto_boards":["partner"],"agentic_enabled":True}
         self.assertEqual(self.client.put("/api/preferences",headers=self.headers,json=prefs).status_code,200)
         with db.db() as con:
             uid=con.execute("SELECT id FROM users").fetchone()[0]
@@ -159,11 +168,13 @@ class OpenApplyTests(unittest.TestCase):
         fake=AsyncMock();fake.__aenter__.return_value=fake;fake.post.return_value=response
         with patch("app.engine.discover",new=AsyncMock(return_value=([sample_job()],[]))),patch("app.engine.lever",new=AsyncMock(return_value=[sample_job()])),patch("app.engine.httpx.AsyncClient",return_value=fake):
             result=asyncio.run(engine.run_cycle(uid))
-            self.assertEqual(result["submitted"],1)
+            self.assertEqual(result["queued"],1);self.assertEqual(result["submitted"],0)
             self.assertTrue(asyncio.run(engine.run_cycle(uid))["skipped"])
-            self.assertEqual(fake.post.await_count,1)
+            self.assertEqual(fake.post.await_count,0)
         with db.db() as con:
-            second=sample_job(external_key="second",external_id="second")
+            con.execute("UPDATE applications SET attempt_at=?,status='applied'",(db.now(),))
+        with db.db() as con:
+            second=sample_job(external_key="second",external_id="second",url="https://jobs.lever.co/partner/second")
             engine.save_job(con,second)
             jid=con.execute("SELECT id FROM jobs WHERE external_key='second'").fetchone()[0]
         aid=self.client.post(f"/api/applications/{jid}",headers=self.headers).json()["id"]

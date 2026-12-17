@@ -4,7 +4,7 @@ import hashlib
 import html
 import os
 import re
-from urllib.parse import urlparse
+from .links import clean_link, canonical_key
 import httpx
 
 def plain(value):
@@ -14,11 +14,11 @@ def boards(name):
     return [b.strip() for b in os.getenv(name,"").split(",") if re.fullmatch(r"[A-Za-z0-9_-]{1,80}",b.strip())][:30]
 
 def normalized(source, board, id_, title, company, location, remote, description, url, published=""):
-    url=str(url or "")
-    if urlparse(url).scheme != "https" or not urlparse(url).hostname or not title or not id_:
-        return None
+    if not title or not id_:return None
+    try:url=clean_link(str(url or ""));key=canonical_key(url)
+    except ValueError:return None
     return dict(external_key=hashlib.sha256(f"{source}:{board}:{id_}".encode()).hexdigest(),
-        source=source,board=board,external_id=str(id_)[:100],title=plain(title)[:300],
+        canonical_key=key,source=source,board=board,external_id=str(id_)[:100],title=plain(title)[:300],
         company=plain(company or board)[:200],location=plain(location or "Location unspecified")[:300],
         remote=int(bool(remote)),description=plain(description)[:24000],url=url[:1500],published=str(published)[:80])
 
@@ -69,11 +69,11 @@ def configured_sources():
 async def discover(roles, locations):
     # All network destinations are static; company identifiers are validated locally.
     cfg=configured_sources()
-    async with httpx.AsyncClient(timeout=httpx.Timeout(20),follow_redirects=False,headers={"User-Agent":"OpenApply/1.0"}) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(20),follow_redirects=False,headers={"User-Agent":"OpenApply/3.0"}) as client:
         semaphore=asyncio.Semaphore(4)
         async def run(name,fn,*args):
             async with semaphore:
-                try:return name,await fn(client,*args),None
+                try:return name,await asyncio.wait_for(fn(client,*args),timeout=25),None
                 except Exception as exc:return name,[],type(exc).__name__
         calls=[]
         for name,fn in (("Greenhouse",greenhouse),("Lever",lever),("Ashby",ashby)):
@@ -81,7 +81,17 @@ async def discover(roles, locations):
         for role in roles[:3]:
             if cfg["Remotive"]:calls.append(run("Remotive",remotive,role))
             if cfg["Adzuna"]:calls.append(run("Adzuna",adzuna,role,locations[0] if locations else ""))
-        results=await asyncio.gather(*calls)
+        # Keep successes if a broad configuration hits the overall deadline.
+        if not calls:return [],[]
+        tasks=[asyncio.create_task(c) for c in calls]
+        try:
+            done,pending=await asyncio.wait(tasks,timeout=95)
+            results=[task.result() for task in done]
+            if pending:results.append(("Discovery deadline",[],"Some sources timed out"))
+        finally:
+            for task in tasks:
+                if not task.done():task.cancel()
+            await asyncio.gather(*tasks,return_exceptions=True)
     jobs={}; errors=[]
     for name,items,error in results:
         if error:errors.append(f"{name}: {error}")

@@ -20,5 +20,22 @@ jobs:
       - run: python -m compileall -q apps/api
       - run: node --check apps/web/static/app.js
       - run: node --check apps/browser-helper/popup.js
-      - run: node --test apps/browser-helper/popup.test.js
+      - run: node --test apps/browser-helper/popup.test.js apps/web/tests/render.test.js
       - run: docker build -t openapply:test .
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt "playwright>=1.50,<2"
+      - run: python -m playwright install --with-deps chromium
+      - run: python tests/browser_smoke.py
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: browser-failure
+          path: browser-failure.png
+          if-no-files-found: ignore
